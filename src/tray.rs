@@ -295,20 +295,30 @@ mod desktop {
     }
 
     fn tray_icon_image() -> Icon {
+        // Amber terminal prompt `>▊`, matching the app icon. On macOS the
+        // icon is used as a template, so only the alpha channel matters there.
         let size = 32_u32;
         let mut rgba = vec![0_u8; (size * size * 4) as usize];
-        for y in 4..28 {
-            for x in 4..28 {
-                let is_c = (x < 9 || !(9..23).contains(&y)) && !(x >= 20 && (9..23).contains(&y));
-                let is_arrow = (x >= 15 && (13..=18).contains(&y))
-                    || (x >= 21 && (9..=22).contains(&y) && x + y >= 32 && x >= y);
-                if is_c || is_arrow {
-                    let offset = ((y * size + x) * 4) as usize;
-                    rgba[offset] = 37;
-                    rgba[offset + 1] = 99;
-                    rgba[offset + 2] = 235;
-                    rgba[offset + 3] = 255;
+        let mut paint = |x: i32, y: i32| {
+            if (0..size as i32).contains(&x) && (0..size as i32).contains(&y) {
+                let offset = ((y as u32 * size + x as u32) * 4) as usize;
+                rgba[offset] = 255;
+                rgba[offset + 1] = 176;
+                rgba[offset + 2] = 0;
+                rgba[offset + 3] = 255;
+            }
+        };
+        for step in 0..=10 {
+            for dx in 0..3 {
+                for dy in 0..3 {
+                    paint(5 + step + dx, 6 + step + dy);
+                    paint(5 + step + dx, 26 - step - dy);
                 }
+            }
+        }
+        for x in 21..=27 {
+            for y in 13..=26 {
+                paint(x, y);
             }
         }
         Icon::from_rgba(rgba, size, size).expect("托盘图标像素尺寸固定有效")
