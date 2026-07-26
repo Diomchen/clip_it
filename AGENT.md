@@ -18,6 +18,11 @@ and ports.
   a LAN benchmark command, and a live device-bubble settings view.
 - Version 0.5 adds signed automatic updates and a native Windows 11 top-level
   `IExplorerCommand` menu; do not introduce a bundled browser runtime.
+- Post-0.5 work adds a QR "send to phone" flow (token-protected LAN HTTP share
+  in the `phone` module with streamed stored-ZIP downloads) and rebuilds the
+  picker and settings pages as a shared glitch-art "signal rack" console. The
+  picker/settings UI stays loopback-only; only the phone share listener binds
+  LAN interfaces.
 - The planned milestone list is complete. Future priorities should be driven by
   explicit product requirements rather than inferred here.
 

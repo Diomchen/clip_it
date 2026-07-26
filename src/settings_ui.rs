@@ -528,17 +528,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_page_contains_glitch_topology_without_placeholders() {
+    fn settings_page_contains_text_mode_terminal_without_placeholders() {
         let page = settings_page(&Settings::default(), "token123");
-        assert!(page.contains("class=\"entity local\""));
+        assert!(page.contains("id=\"grid\""));
+        assert!(page.contains("id=\"overlay\""));
+        assert!(page.contains("id=\"ticker\""));
         assert!(page.contains("/api/${kind}"));
-        assert!(page.contains("id=\"asciiLayer\""));
-        assert!(page.contains("id=\"signalPath\""));
-        assert!(page.contains("requestAnimationFrame(animateDrag)"));
-        assert!(page.contains("reactToPointer"));
+        assert!(page.contains("renderGrid"));
+        assert!(page.contains("toggleLink"));
         assert!(page.contains("transmitAscii"));
-        assert!(page.contains("dematerializing"));
-        assert!(page.contains("materializing"));
+        assert!(page.contains("linePath"));
+        assert!(page.contains("scramble"));
+        assert!(page.contains("PHOSPHOR"));
         assert!(!page.contains("__TOKEN__"));
         assert!(!page.contains("__DEVICE_NAME__"));
         assert!(!page.contains("__DEVICE_EMOJI__"));

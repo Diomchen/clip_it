@@ -3,6 +3,7 @@ mod config;
 mod confirmation;
 mod discovery;
 mod integration;
+mod phone;
 mod picker;
 mod protocol;
 mod settings_ui;

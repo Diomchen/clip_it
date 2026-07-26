@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLIP-IT TRANSMIT</title>
+<style>
+:root{color-scheme:dark;--p:#ffb000;--pd:#8f6c1c;--pb:#ffdf8a;--bg:#060402;--lh:16px}
+*{box-sizing:border-box;margin:0}
+html{background:#020101}
+body{min-height:100vh;display:grid;place-items:center;padding:26px 10px;background:radial-gradient(ellipse at 50% 42%,#0d0803 0,#020101 78%);color:var(--p);font:13px/var(--lh) "Cascadia Mono","SFMono-Regular",Consolas,ui-monospace,monospace;text-shadow:0 0 7px rgba(255,176,0,.32)}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:60;background:repeating-linear-gradient(0deg,transparent 0 2px,rgba(0,0,0,.22) 2px 3px)}
+body:after{content:"";position:fixed;inset:0;pointer-events:none;z-index:61;background:radial-gradient(ellipse at 50% 50%,transparent 58%,rgba(0,0,0,.55) 100%)}
+::selection{background:var(--p);color:#060402;text-shadow:none}
+.screen{width:min(84ch,100%);border:3px double var(--pd);padding:0 0 12px;background:rgba(8,5,1,.8);box-shadow:0 0 44px rgba(255,176,0,.09),inset 0 0 70px rgba(255,176,0,.045);animation:flicker 6.4s steps(1) infinite}
+.bar{display:flex;justify-content:space-between;gap:8px;padding:2px 10px;background:var(--p);color:#060402;text-shadow:none;font-weight:700;letter-spacing:.04em}
+.bar .blink{animation:blink 1.1s steps(1) infinite}
+.rule{display:flex;white-space:nowrap;color:var(--pd);padding:0 10px;margin-top:8px}
+.rule b{color:var(--p);font-weight:400}
+.rule i{flex:1;overflow:hidden;font-style:normal}
+.rule .tail{flex:0 0 auto;color:var(--p)}
+.pline{padding:2px 10px;white-space:pre-wrap}
+.pline b{color:var(--pb);font-weight:400;text-shadow:0 0 9px rgba(255,223,138,.6)}
+.pline.dim,.dim{color:var(--pd)}
+#grid{padding:2px 0;min-height:calc(var(--lh) * 4)}
+.row{display:flex;gap:1ch;align-items:baseline;width:100%;padding:1px 10px;border:0;background:transparent;color:var(--p);font:inherit;text-align:left;cursor:pointer;text-shadow:inherit}
+.row:hover:not(:disabled){background:rgba(255,176,0,.1)}
+.row:disabled{color:var(--pd);cursor:not-allowed;text-shadow:none}
+.row .idx{flex:0 0 3ch}
+.row .em{flex:0 0 3ch;filter:sepia(1) saturate(.6) hue-rotate(-8deg)}
+.row:hover:not(:disabled) .em{filter:none}
+.row .name{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .lead{flex:1;overflow:hidden;color:var(--pd);text-shadow:none}
+.row .addr{flex:0 0 auto;color:var(--pd);text-shadow:none}
+.row .st{flex:0 0 16ch;text-align:right}
+.row .st.ok{color:var(--pb)}
+.row .st.err{color:#ff5230}
+.row.sending .st{color:var(--pb);animation:blink .5s steps(1) infinite}
+#empty{padding:4px 10px;color:var(--pd)}
+#empty .blink{animation:blink 1.3s steps(1) infinite}
+.phone{display:flex;gap:2ch;padding:4px 10px 0;flex-wrap:wrap}
+.qr-wrap{flex:0 0 auto}
+.qr{width:23ch;background:#f5efdf;color:#151005;padding:8px;box-shadow:0 0 0 1px var(--pd),0 0 24px rgba(255,176,0,.14)}
+.qr svg{display:block;width:100%;height:auto}
+.qr-cap{color:var(--pd);text-align:center;padding-top:2px}
+.pinfo{flex:1;min-width:30ch}
+.url{color:var(--pb);word-break:break-all;user-select:all}
+.url:before{content:"LINK> ";color:var(--pd)}
+.phint{color:var(--pd);white-space:pre-wrap;margin-top:calc(var(--lh) / 2)}
+.qr-err{margin:2px 10px;padding:4px 1ch;border:1px dashed #ff5230;color:#ff5230;white-space:pre-wrap}
+.qr-err span{color:var(--pd)}
+.foot{display:flex;justify-content:space-between;gap:2ch;align-items:baseline;padding:2px 10px;margin-top:6px}
+#status{white-space:pre-wrap;overflow:hidden;text-overflow:ellipsis}
+.cur{display:inline-block;width:1ch;background:var(--p);animation:blink .9s steps(1) infinite}
+#close{flex:0 0 auto;border:0;background:transparent;color:var(--p);font:inherit;cursor:pointer;padding:0;text-shadow:inherit}
+#close:hover:not(:disabled){background:var(--p);color:#060402;text-shadow:none}
+#close:disabled{color:var(--pd)}
+@keyframes blink{0%,55%{opacity:1}56%,100%{opacity:0}}
+@keyframes flicker{0%,100%{opacity:1}91.8%{opacity:1}92%{opacity:.82}92.4%{opacity:.97}95%{opacity:.97}95.2%{opacity:.88}95.4%{opacity:1}}
+@media(max-width:900px){body{font-size:11px;--lh:14px}}
+@media(max-width:640px){body{font-size:9px;--lh:12px;padding:10px 2px}.row .st{flex-basis:12ch}.row .addr{display:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<div class="screen">
+  <div class="bar"><span>▌CLIP-IT TRANSMIT TERMINAL</span><span>UPLINK:<span class="blink">READY</span></span></div>
+  <div class="pline">PAYLOAD..: <b>__PAYLOAD_SUMMARY__</b></div>
+  <div class="pline dim">MANIFEST.: __PAYLOAD_NAMES__</div>
+  <div class="rule"><b>─┤ LAN CHANNELS ├</b><i>────────────────────────────────────────────────────────────────────────────────────</i><span class="tail" id="count">SCANNING…</span><b>─</b></div>
+  <div id="grid"></div>
+  <div id="empty">[ NO CARRIER ]<span class="blink">▁</span> WAITING FOR NEARBY SIGNALS ── 点击任意频道即刻发送</div>
+  <div class="rule"><b>─┤ PHONE LINK ├</b><i>────────────────────────────────────────────────────────────────────────────────────</i><span class="tail" id="pulls">PULLS_00</span><b>─</b></div>
+  __PHONE_PANEL__
+  <div class="foot"><span id="status">&gt; READY ── 点击频道行发送；手机扫码直接下载<span class="cur">&nbsp;</span></span><button id="close" type="button">[ END SESSION ]</button></div>
+</div>
+<script>
+const token="__TOKEN__",grid=document.getElementById("grid"),empty=document.getElementById("empty"),count=document.getElementById("count"),pulls=document.getElementById("pulls"),statusLine=document.getElementById("status"),closeButton=document.getElementById("close");
+const rows=new Map(),results=new Map(),SPIN="|/-\\";
+let sending=false,closed=false,spinFrame=0,spinTimer=null;
+function setStatus(message){statusLine.innerHTML="";statusLine.append(`> ${message}`);const cur=document.createElement("span");cur.className="cur";cur.innerHTML="&nbsp;";statusLine.append(cur)}
+function createRow(device){const el=document.createElement("button");el.type="button";el.className="row";el.dataset.id=device.id;el.innerHTML='<span class="idx"></span><span class="em"></span><span class="name"></span><span class="lead"></span><span class="addr"></span><span class="st"></span>';el.addEventListener("click",()=>transmit(device.id));grid.appendChild(el);rows.set(device.id,el);return el}
+function render(state){const active=new Set();let online=0;state.peers.forEach((device,index)=>{active.add(device.id);const el=rows.get(device.id)||createRow(device);el.dataset.id=device.id;el.querySelector(".idx").textContent=`F${index+1}`;el.querySelector(".em").textContent=device.emoji;el.querySelector(".name").textContent=device.name;el.querySelector(".lead").textContent="·".repeat(60);el.querySelector(".addr").textContent=device.online?device.addr:"";const st=el.querySelector(".st"),result=results.get(device.id);if(el.classList.contains("sending")){st.textContent=`[ TX ${SPIN[spinFrame%4]} ]`}else if(result){st.textContent=result.ok?"[ OK·SENT ]":"[ ERR ]";st.className=`st ${result.ok?"ok":"err"}`}else{st.textContent=device.online?"[ SEND ]":"[ NO_CARRIER ]";st.className="st"}el.disabled=!device.online||sending;if(device.online)online++});for(const[id,el]of rows){if(!active.has(id)){el.remove();rows.delete(id)}}empty.style.display=state.peers.length?"none":"block";count.textContent=`ONLINE_${String(online).padStart(2,"0")} SEEN_${String(state.peers.length).padStart(2,"0")}`;if(state.phone)pulls.textContent=`PULLS_${String(state.phone.downloads).padStart(2,"0")}`}
+async function refresh(){if(closed)return;try{const response=await fetch(`/api/state?token=${token}`,{cache:"no-store"});if(!response.ok)throw new Error();render(await response.json())}catch(error){count.textContent="SIGNAL_INTERRUPTED"}}
+async function transmit(id){if(sending||closed)return;const el=rows.get(id);if(!el||el.disabled)return;sending=true;results.delete(id);el.classList.add("sending");const name=el.querySelector(".name").textContent;setStatus(`TRANSMITTING → ${name}`);spinTimer=setInterval(()=>{spinFrame++;const st=el.querySelector(".st");st.textContent=`[ TX ${SPIN[spinFrame%4]} ]`},140);for(const row of rows.values())row.disabled=true;try{const response=await fetch(`/api/send?token=${token}&id=${id}`,{cache:"no-store"});const data=await response.json();results.set(id,{ok:data.ok});setStatus(data.message)}catch(error){results.set(id,{ok:false});setStatus("发送失败：连接中断")}finally{sending=false;clearInterval(spinTimer);el.classList.remove("sending");refresh()}}
+closeButton.addEventListener("click",async()=>{closed=true;try{await fetch(`/api/close?token=${token}`,{cache:"no-store"})}catch(error){}setStatus("SESSION_TERMINATED ── 可以关闭本页面");closeButton.disabled=true;for(const row of rows.values())row.disabled=true;window.close()});
+refresh();setInterval(refresh,1500);
+</script>
+</body>
+</html>

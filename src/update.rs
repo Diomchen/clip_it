@@ -3,6 +3,8 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
+    sync::Arc,
+    time::Duration,
 };
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -98,8 +100,27 @@ pub fn install_latest(config_dir: &Path, parent_pid: Option<u32>) -> Result<Stri
     Ok(update.version)
 }
 
+/// `ureq` is built with `default-features = false`, which disables its bundled
+/// rustls backend; HTTPS only works through an agent that carries an explicit
+/// TLS connector. Using the OS stack (schannel / Security.framework) keeps the
+/// binary small and trusts the system certificate store.
+fn http_agent(total_timeout: Option<Duration>) -> Result<ureq::Agent> {
+    let connector = native_tls::TlsConnector::new().context("初始化系统 TLS 组件失败")?;
+    let mut builder = ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(connector))
+        .try_proxy_from_env(true)
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(30));
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    Ok(builder.build())
+}
+
 fn download_small(url: &str, limit: usize) -> Result<Vec<u8>> {
-    let response = ureq::get(url)
+    let response = http_agent(Some(Duration::from_secs(30)))?
+        .get(url)
         .set("User-Agent", USER_AGENT)
         .call()
         .with_context(|| format!("请求 {url} 失败"))?;
@@ -154,7 +175,10 @@ fn validate_artifact(artifact: &UpdateArtifact) -> Result<()> {
 fn download_artifact(artifact: &UpdateArtifact, destination: &Path) -> Result<()> {
     validate_artifact(artifact)?;
     let temporary = destination.with_extension("download");
-    let response = ureq::get(&artifact.url)
+    // No overall timeout here: installers can be large and slow to fetch. The
+    // connect/read timeouts on the agent still prevent an indefinite hang.
+    let response = http_agent(None)?
+        .get(&artifact.url)
         .set("User-Agent", USER_AGENT)
         .call()
         .context("下载更新安装包失败")?;
