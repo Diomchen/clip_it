@@ -51,6 +51,15 @@ and ports.
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets --all-features -- -D warnings`
 
+The commands above only cover the current host's platform code: the KVM capture
+and injection backends are behind `cfg(target_os = ...)`, so a macOS machine
+never compiles the Windows backend and vice versa. Cross-check the other
+platform before pushing. `blake3/pure` swaps in the pure-Rust implementation so
+no foreign assembler is needed; it changes nothing about this crate's code.
+
+- `rustup target add x86_64-pc-windows-msvc`
+- `cargo clippy --target x86_64-pc-windows-msvc --all-targets --features blake3/pure -- -D warnings`
+
 ## Maintenance Guide
 
 - Protocol types and framing belong in a small protocol module.

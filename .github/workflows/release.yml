@@ -23,6 +23,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Validate release tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -36,6 +37,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --all-targets --all-features --locked
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      # 本 job 跑在 Linux 上，`cfg(target_os = "windows")` 与 `cfg(target_os =
+      # "macos")` 都为假，KVM 的平台后端整块被排除在外。没有这一步的话，上千行
+      # 平台代码在 PR 阶段完全不过静态检查。
+      # blake3/pure 换成纯 Rust 实现，避免为交叉目标去找 MSVC 汇编器；它只影响
+      # blake3 自身的编译方式，不改变对本仓库代码的检查。
+      - name: Clippy for the Windows target
+        run: >
+          cargo clippy --target x86_64-pc-windows-msvc --all-targets
+          --features blake3/pure --locked -- -D warnings
 
   windows:
     name: Windows EXE
@@ -55,6 +65,8 @@ jobs:
           key: windows-x86_64
       - name: Test Windows target
         run: cargo test --all-targets --all-features --locked
+      - name: Clippy Windows target
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Build Windows package
         shell: pwsh
         run: |
@@ -98,6 +110,8 @@ jobs:
           key: macos-universal
       - name: Test macOS target
         run: cargo test --all-targets --all-features --locked
+      - name: Clippy macOS target
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Import Apple signing certificate
         if: env.MACOS_CERTIFICATE_BASE64 != ''
         shell: bash

@@ -29,7 +29,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        },
         System::{
             LibraryLoader::GetModuleHandleW,
             Threading::{
@@ -46,16 +48,16 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                DispatchMessageW, GetCursorPos, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-                LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE,
-                MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-                QS_ALLINPUT, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1, RI_MOUSE_BUTTON_1_DOWN,
-                RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP,
-                RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP, RI_MOUSE_BUTTON_4_DOWN,
-                RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
-                RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, RegisterClassW, SetWindowsHookExW,
-                UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-                WM_APP, WM_INPUT, WNDCLASSW,
+                DispatchMessageW, GetClipCursor, GetCursorPos, HHOOK, HWND_MESSAGE,
+                KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+                MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+                PostThreadMessageW, QS_ALLINPUT, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
+                RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_DOWN,
+                RI_MOUSE_BUTTON_2_UP, RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP,
+                RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN,
+                RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, RegisterClassW,
+                SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WNDCLASSW,
             },
         },
     },
@@ -373,20 +375,29 @@ fn unregister_raw_input() {
 
 /// 注册消息窗口类。类名带 ClipIt 前缀，避免与 Synergy / LocalSend 或宿主程序撞名。
 ///
-/// 类是进程级的且不随窗口销毁，因此只注册一次；反复启停捕获时重复注册会失败。
+/// 类是进程级的且不随窗口销毁，因此只需成功注册一次。**失败不写入 `OnceLock`**：
+/// 缓存一次失败会让之后每一次 `start()` 都无法恢复，只能重启进程。
 fn class_name() -> Result<windows::core::PCWSTR> {
-    static ATOM: OnceLock<u16> = OnceLock::new();
-    let atom = *ATOM.get_or_init(|| {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+
+    if REGISTERED.get().is_none() {
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
-            hInstance: unsafe { GetModuleHandleW(None) }.unwrap_or_default().into(),
+            hInstance: unsafe { GetModuleHandleW(None) }
+                .context("读取模块句柄失败")?
+                .into(),
             lpszClassName: w!("ClipItKvmRawInput"),
             ..Default::default()
         };
-        unsafe { RegisterClassW(&class) }
-    });
-    if atom == 0 {
-        bail!("注册 Raw Input 消息窗口类失败");
+        if unsafe { RegisterClassW(&class) } == 0 {
+            // 类已存在也返回 0。这在正常重启捕获时不会发生（有 OnceLock 挡着），
+            // 但进程内若有别处注册过同名类，视作成功而不是硬失败。
+            let last = unsafe { GetLastError() };
+            if last != ERROR_CLASS_ALREADY_EXISTS {
+                bail!("注册 Raw Input 消息窗口类失败: {last:?}");
+            }
+        }
+        let _ = REGISTERED.set(());
     }
     Ok(w!("ClipItKvmRawInput"))
 }
@@ -396,7 +407,7 @@ fn class_name() -> Result<windows::core::PCWSTR> {
 /// `WM_INPUT` 在这里被派发到 [`wndproc`]，事件随即进入环形队列。等待有上界，
 /// 因此停止与光标钉住都不依赖任何一条消息必须送达。
 fn pump(stopping: &AtomicBool, suppress: &AtomicBool) {
-    let mut clipped = false;
+    let mut pinned: Option<RECT> = None;
     while !stopping.load(Ordering::Acquire) {
         let mut message = MSG::default();
         // 抽干队列。不调用 TranslateMessage：仅消息窗口不需要字符翻译。
@@ -406,30 +417,34 @@ fn pump(stopping: &AtomicBool, suppress: &AtomicBool) {
 
         // 钩子已经吞掉了移动事件；钉住光标是钩子被系统跳过
         // （`LowLevelHooksTimeout`）时的兜底，防止本机指针跟着漂移。
-        let suppressing = suppress.load(Ordering::Relaxed);
-        if suppressing != clipped {
-            clipped = suppressing;
-            sync_cursor_clip(suppressing);
+        match (suppress.load(Ordering::Relaxed), pinned) {
+            (true, None) => pinned = pin_cursor(),
+            // 每轮重新断言，而不是只在抑制状态翻转时钉一次：注入侧的 `warp()`
+            // 会主动解除 clip（否则落点会被钳住），只靠边沿触发的话 clip 一去
+            // 不回，本机指针就会在抑制期间跟着漂。断言时复用最初钉住的矩形而不
+            // 是当前光标位置，这样即使钩子被跳过导致指针漂了一下，也会被拉回去。
+            (true, Some(rect)) => reassert_cursor_clip(&rect),
+            (false, Some(_)) => {
+                pinned = None;
+                let _ = unsafe { ClipCursor(None) };
+            }
+            (false, None) => {}
         }
 
         unsafe {
             MsgWaitForMultipleObjectsEx(None, POLL_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
-    if clipped {
-        sync_cursor_clip(false);
+    if pinned.is_some() {
+        let _ = unsafe { ClipCursor(None) };
     }
 }
 
-/// 把光标钉在当前位置的 1×1 矩形里，或放开它。
-fn sync_cursor_clip(pin: bool) {
-    if !pin {
-        let _ = unsafe { ClipCursor(None) };
-        return;
-    }
+/// 把光标钉在当前位置的 1×1 矩形里，返回钉住的矩形。
+fn pin_cursor() -> Option<RECT> {
     let mut point = POINT::default();
     if unsafe { GetCursorPos(&mut point) }.is_err() {
-        return;
+        return None;
     }
     let rect = RECT {
         left: point.x,
@@ -437,7 +452,28 @@ fn sync_cursor_clip(pin: bool) {
         right: point.x + 1,
         bottom: point.y + 1,
     };
-    let _ = unsafe { ClipCursor(Some(&rect)) };
+    if unsafe { ClipCursor(Some(&rect)) }.is_err() {
+        return None;
+    }
+    Some(rect)
+}
+
+/// 若当前的 clip 矩形已不是我们钉的那个，就重新钉一次。
+///
+/// 读一次再决定写，避免在没人动过 clip 的常态下每 8 ms 白调一次系统调用。
+fn reassert_cursor_clip(rect: &RECT) {
+    let mut current = RECT::default();
+    if unsafe { GetClipCursor(&mut current) }.is_ok() && same_rect(&current, rect) {
+        return;
+    }
+    let _ = unsafe { ClipCursor(Some(rect)) };
+}
+
+fn same_rect(left: &RECT, right: &RECT) -> bool {
+    left.left == right.left
+        && left.top == right.top
+        && left.right == right.right
+        && left.bottom == right.bottom
 }
 
 /// 当前是否要吞掉本机输入。

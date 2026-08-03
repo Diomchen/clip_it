@@ -24,7 +24,7 @@ use windows::Win32::UI::{
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
         MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
     },
-    WindowsAndMessaging::{SetCursorPos, XBUTTON1, XBUTTON2},
+    WindowsAndMessaging::{ClipCursor, SetCursorPos, XBUTTON1, XBUTTON2},
 };
 
 use crate::kvm::{capture::INJECTED_TAG, inject::Inject, keymap};
@@ -132,7 +132,13 @@ impl Inject for WinInject {
     }
 
     fn warp(&mut self, x: i32, y: i32) -> Result<()> {
+        // 捕获线程在抑制期间把光标钉在 1×1 矩形里，而它要到下一个轮询步长才会
+        // 解除（最长 8 ms）。`SetCursorPos` 受当前 clip 矩形约束，此刻直接调用会
+        // 被钳回原位、落点静默失效——焦点交还给本机时光标就不会出现在进入边缘。
+        // 先放开再移动；捕获线程会在下一轮重新断言自己的 clip。
         // SAFETY: 纯值参数，无指针。
+        let _ = unsafe { ClipCursor(None) };
+        // SAFETY: 同上。
         unsafe { SetCursorPos(x, y) }.context("移动光标失败")
     }
 }
