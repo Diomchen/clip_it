@@ -83,6 +83,12 @@ pub fn run(target: Option<SocketAddr>, packets: usize) -> Result<Report> {
         bail!("基准包数必须大于 0");
     }
 
+    // 会话运行期间捕获后端会把定时器精度提到 1 ms（`winsys::TimerResolution`）。
+    // 基准若不做同样的事，量到的就不是会话的真实条件：Windows 默认 15.6 ms 的
+    // 调度粒度会给回环往返凭空加上十几毫秒的尾部。
+    #[cfg(target_os = "windows")]
+    let _timer = crate::kvm::winsys::TimerResolution::acquire();
+
     let target = match target {
         Some(address) => address,
         None => {

@@ -162,7 +162,35 @@ fn post_plain_motion(dx: i32, dy: i32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn post_plain_motion(dx: i32, dy: i32) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    };
+
+    let inputs = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                // 关键：**不**带 INJECTED_TAG，因此它对捕获侧而言是「外来」事件。
+                dwExtraInfo: 0,
+            },
+        },
+    }];
+    // SAFETY: `inputs` 是本地数组，`cbsize` 如实给出单个 INPUT 的大小。
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        anyhow::bail!("投递自检事件失败");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn post_plain_motion(dx: i32, dy: i32) -> Result<()> {
     let _ = (dx, dy);
     anyhow::bail!("当前平台尚未实现自检事件投递")

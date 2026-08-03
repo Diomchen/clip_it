@@ -16,6 +16,8 @@ pub mod platform;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 /// 平台注入后端。每个方法都对应一次系统调用级别的注入。
 pub trait Inject: Send {

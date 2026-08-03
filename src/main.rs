@@ -468,7 +468,12 @@ fn probe_kvm() {
             Ok(()) => {
                 // 立刻停掉：自检只验证权限与后端可用，不接管任何输入。
                 capture.stop();
+                #[cfg(target_os = "macos")]
                 println!("  捕获后端：可用（辅助功能与输入监控已授权）");
+                #[cfg(target_os = "windows")]
+                println!("  捕获后端：可用（Raw Input 与低级钩子均已就绪）");
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                println!("  捕获后端：可用");
             }
             Err(error) => println!("  捕获后端：不可用 — {error:#}"),
         },
@@ -477,6 +482,15 @@ fn probe_kvm() {
 
     #[cfg(target_os = "macos")]
     println!("  提示：密码框等启用 Secure Input 的场景下按键无法被捕获，这是系统限制。");
+    #[cfg(target_os = "windows")]
+    match kvm::winsys::is_elevated() {
+        Ok(true) => println!("  权限：已提升，可以控制以管理员身份运行的窗口。"),
+        Ok(false) => println!(
+            "  权限：未提升 — UIPI 会挡住对以管理员身份运行的窗口（含 UAC 弹窗）的\
+             输入注入。需要控制它们时请以管理员身份启动 ClipIt；Synergy 同样受限。"
+        ),
+        Err(error) => println!("  权限：无法确定 — {error:#}"),
+    }
 }
 
 async fn serve(config: AppConfig, policy: ReceivePolicy) -> Result<()> {

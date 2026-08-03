@@ -9,6 +9,8 @@ use anyhow::Result;
 
 #[cfg(target_os = "macos")]
 pub use super::macos::MacCapture;
+#[cfg(target_os = "windows")]
+pub use super::windows::WinCapture;
 
 use super::Capture;
 
@@ -18,8 +20,12 @@ pub fn new_capture(suppress: Arc<AtomicBool>) -> Result<Box<dyn Capture>> {
     Ok(Box::new(MacCapture::with_suppress_flag(suppress)))
 }
 
-/// Windows 后端在 M2 落地。
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn new_capture(suppress: Arc<AtomicBool>) -> Result<Box<dyn Capture>> {
+    Ok(Box::new(WinCapture::with_suppress_flag(suppress)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn new_capture(suppress: Arc<AtomicBool>) -> Result<Box<dyn Capture>> {
     let _ = suppress;
     anyhow::bail!("当前平台的 KVM 输入捕获尚未实现")

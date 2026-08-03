@@ -9,13 +9,24 @@ use anyhow::Result;
 use super::ring::Producer;
 
 /// 打在自己注入事件上的标记，捕获侧据此放行，避免 A→B 的注入被 B 捕获后再发回
-/// A 形成回环风暴。macOS 用 `EVENT_SOURCE_USER_DATA` 承载；Windows 由系统的
-/// `LLMHF_INJECTED` 标志天然提供，不需要这个值。
+/// A 形成回环风暴。macOS 用 `EVENT_SOURCE_USER_DATA` 承载，Windows 用
+/// `SendInput` 的 `dwExtraInfo`（见 [`INJECTED_TAG`]）。
 pub const INJECTED_MARKER: i64 = 0x_C1_1B_17_01;
+
+/// [`INJECTED_MARKER`] 的 Windows 形态。
+///
+/// Raw Input 的 `ulExtraInformation` / `ExtraInformation` 只有 32 位，标记必须
+/// 完整装得下，`windows.rs` 里有一条测试守着这个前提。低级钩子那一侧不需要它——
+/// 系统自带 `LLMHF_INJECTED` / `LLKHF_INJECTED` 标志，但 Raw Input 不参与钩子链，
+/// 拿不到那个标志，因此捕获路径必须靠这个自带标记来过滤回环。
+#[cfg(target_os = "windows")]
+pub const INJECTED_TAG: u32 = INJECTED_MARKER as u32;
 
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod platform;
+#[cfg(target_os = "windows")]
+mod windows;
 
 /// 捕获到的一个原始输入事件。
 ///

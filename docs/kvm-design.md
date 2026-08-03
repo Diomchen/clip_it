@@ -558,7 +558,7 @@ Win→Win} × {ClipIt, Synergy 3}，每格重复 3 轮取中位数，关闭 VPN 
 | 阶段 | 内容 | 出口标准 | 状态 |
 |---|---|---|---|
 | M1 | `wire.rs` + `net.rs`：二进制协议、MAC、自愈语义、`kvm bench`（方法 A） | 单机回环 P99 < 0.3 ms；协议单元测试覆盖丢包/乱序/重放 | **已完成**，见下 |
-| M2 | Windows 捕获 + 注入；单向 Win→Win 可用 | 能在两台 Windows 间跨屏打字与画图，无卡键 | 平台无关部分已完成（`keymap.rs`、`layout.rs`），Raw Input / `SendInput` 后端待做 |
+| M2 | Windows 捕获 + 注入；单向 Win→Win 可用 | 能在两台 Windows 间跨屏打字与画图，无卡键 | 后端已实现（Raw Input + 低级钩子 / `SendInput` 扫描码），单机 `probe`/`selftest` 通过；**双机跨屏尚未验证** |
 | M3 | macOS 捕获 + 注入；Win↔Mac 双向 | 修饰键映射正确；Secure Input 有明确降级行为 | 后端已实现（`CGEventTap` + `CGEventPost`），待真机授权后验证 |
 | M4 | 状态机、拓扑设置页、预热、看门狗、热键、剪贴板联动 | 连续 8 小时日常使用无失控、无卡键 | 状态机、边缘迟滞、预热、看门狗、夺回热键已完成；设置页与剪贴板联动待做 |
 | M5 | 配对与加密（§9）、方法 B 基准、文档 | A/B 实测达到 §3 验收门槛 | 未开始 |
@@ -639,6 +639,81 @@ ClipIt KVM 自检
 > 已改为「带超时的 `CFRunLoopRunInMode` 轮询 + 停止标志」，竞态从结构上消除，
 > 顺带去掉了一处 `unsafe impl Send`，并让轮询循环可以承担 tap 被系统禁用后的
 > 重新启用。这个缺陷编译器和单元测试都发现不了，只有真跑才会暴露。
+
+### Windows 后端的验证状态（2026-08-03）
+
+已交付 `capture/windows.rs`（Raw Input 读 + 低级钩子拦）与 `inject/windows.rs`
+（`SendInput` 扫描码），另补齐三项本平台专属的调优与探测：
+
+| 文件 | 内容 | 设计出处 |
+|---|---|---|
+| `src/kvm/capture/windows.rs` | Raw Input（`WM_INPUT`，`RIDEV_INPUTSINK`）读事件；`WH_KEYBOARD_LL` / `WH_MOUSE_LL` 只做拦截 | §6.1 |
+| `src/kvm/inject/windows.rs` | `SendInput`：`KEYEVENTF_SCANCODE` 键盘、相对模式鼠标、120 一格滚轮 | §6.1 |
+| `src/kvm/winsys.rs` | 关闭进程执行速度节流；读取令牌提升状态以明示 UIPI 限制 | §6.1、§15 |
+| `src/kvm/net.rs` | `SIO_UDP_CONNRESET`：关掉 UDP 的 ICMP 复位语义 | §10 |
+
+开发机（未提升）实际输出：
+
+```
+ClipIt KVM 自检
+  注入后端：可用
+  捕获后端：可用（Raw Input 与低级钩子均已就绪）
+  权限：未提升 — UIPI 会挡住对以管理员身份运行的窗口（含 UAC 弹窗）的输入注入。
+
+  捕获外来事件：通过
+  过滤自注入事件：通过
+```
+
+**已在真机验证**：
+
+1. 仅消息窗口（`HWND_MESSAGE`）配合 `RIDEV_INPUTSINK` 确实收得到 `WM_INPUT`。
+   这一条此前只是推断，是整个后端最大的未知数。
+2. **自注入事件被正确过滤**。注入侧写进 `SendInput` 的 `dwExtraInfo` 会原样出现在
+   Raw Input 的 `ulExtraInformation` 里，A→B→A 的注入回环风暴不会发生。
+
+> 设计文稿 §6.4 原先写「Windows 由系统提供 `LLMHF_INJECTED`，不需要 macOS 那套
+> `INJECTED_MARKER`」。这对**钩子**成立，对**捕获**不成立——Raw Input 刻意不参与
+> 低级钩子链，因此拿不到那个标志。捕获路径必须自带标记，否则会形成回环风暴。
+
+**仍需验证**：
+
+1. **双机跨屏**（M2 的真正出口标准）：需要第二台 Windows。
+2. 物理左右修饰键是否被区分。Windows 靠 `E0` 位区分，与 macOS 的设备相关标志位
+   不同，原理上可由合成事件覆盖，但尚未接进 `selftest`；`clip-it kvm watch`
+   可人工核对。
+3. 高分辨率滚轮手感，以及 `ClipCursor` 在多显示器下的表现。
+
+#### 定时器粒度是 Windows 上尾部延迟的主因（2026-08-03 实测）
+
+同一台开发机、同一个 release 二进制、20000 包回环，唯一变量是有没有把系统定时器
+精度提到 1 ms（`winsys::TimerResolution`）：
+
+| 定时器粒度 | P50 | P99 | P99.9 | 最大 |
+|---|---:|---:|---:|---:|
+| 默认 15.6 ms | 0.058 ms | 0.229 ms | 4.277 ms | 16.471 ms |
+| 提到 1 ms | 0.054 ms | 0.196 ms | **0.320 ms** | **2.207 ms** |
+
+（后者取三轮中位数；三轮分别为 P99.9 0.320 / 0.312 / 1.476 ms。）
+
+P50 几乎不动而 P99.9 差 13 倍，说明这**不是**每包的处理成本，而是线程让出 CPU 后
+要等一整个时钟节拍才被重新调度。16.4 ms 的最大值正好是一个默认节拍。
+
+两条结论：
+
+1. §6.1 要求的 `timeBeginPeriod(1)` 不是可选优化，它是 Windows 上达成 §3 尾部
+   指标的前提。捕获后端在会话期间持有它，基准也必须持有，否则量到的不是会话的
+   真实条件。
+2. `run.rs` 的 `ACTIVE_POLL = 200 µs` 在 Windows 上**不可能被如实兑现**：套接字读
+   超时受同一个定时器粒度约束，提精度后下限也只有 1 ms。空闲时这决定捕获队列里
+   的事件最坏要等多久才被发出。若真机测出跨屏输入偏慢，这里是第一个要查的地方
+   （可考虑用 `WaitOnAddress` 或事件对象把捕获线程与运行循环直接挂钩，
+   而不是靠轮询）。
+
+> 单元测试当场抓到一个真实缺陷：Pause 的扫描码序列 `E1 1D 45` 里，第一段 `1D`
+> 与左 Ctrl 相同（靠 `E1` 位可以拦掉），但**第二段 `45` 与 NumLock 完全相同且不带
+> `E1` 前缀**。只看扫描码会让一次 Pause 变成对端的一次 NumLock 切换。已改为按
+> 虚拟键 `VK_PAUSE` 整颗拦掉。这与 M1 期间键位表暴露的 NumLock/Pause 撞码是同一个
+> 根因的两个面。
 
 ---
 

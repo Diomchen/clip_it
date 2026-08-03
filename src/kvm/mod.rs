@@ -22,4 +22,6 @@ pub mod ring;
 pub mod run;
 pub mod selftest;
 pub mod session;
+#[cfg(target_os = "windows")]
+pub mod winsys;
 pub mod wire;

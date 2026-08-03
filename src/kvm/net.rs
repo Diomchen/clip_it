@@ -67,6 +67,10 @@ impl InputSocket {
         if let Err(error) = socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES) {
             eprintln!("设置 KVM 接收缓冲失败: {error}");
         }
+        #[cfg(target_os = "windows")]
+        if let Err(error) = disable_conn_reset(&socket) {
+            eprintln!("{error:#}");
+        }
 
         Ok(Self {
             socket: socket.into(),
@@ -99,6 +103,43 @@ impl InputSocket {
     pub fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.socket.recv_from(buffer)
     }
+}
+
+/// 关掉 Windows 上 UDP 的 ICMP 复位语义。
+///
+/// `connect()` 之后若对端不在线，系统会把收到的 ICMP「端口不可达」翻译成
+/// `WSAECONNRESET` 从 `recv_from` 返回。这个错误既不是超时、又会**立刻**返回，
+/// 运行循环于是既收不到包也不再阻塞，退化成一边刷屏一边满速空转的忙等——
+/// 对端重启一次就足以触发（`docs/kvm-design.md` §10）。
+#[cfg(target_os = "windows")]
+fn disable_conn_reset(socket: &Socket) -> Result<()> {
+    use std::os::windows::io::AsRawSocket;
+
+    use windows::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET, WSAIoctl};
+
+    // FALSE = 不要把 ICMP 不可达变成套接字错误。
+    let disabled = 0_u32;
+    let mut returned = 0_u32;
+    // SAFETY: 入参缓冲是本地变量且长度如实给出；不使用重叠 I/O，因此后两个
+    // 参数为空，调用是同步的，不会保留任何指针。
+    let result = unsafe {
+        WSAIoctl(
+            SOCKET(socket.as_raw_socket() as usize),
+            SIO_UDP_CONNRESET,
+            Some(std::ptr::from_ref(&disabled).cast()),
+            size_of::<u32>() as u32,
+            None,
+            0,
+            &mut returned,
+            None,
+            None,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error())
+            .context("关闭 UDP 复位语义失败，对端重启可能导致输入线程空转");
+    }
+    Ok(())
 }
 
 /// 发送端会话状态。

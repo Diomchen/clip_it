@@ -27,8 +27,11 @@ and ports.
   explicit product requirements rather than inferred here.
 - Cross-screen keyboard/mouse sharing (KVM) is in development against
   `docs/kvm-design.md`. Milestone M1 (binary input wire protocol, self-healing
-  receiver, UDP session, latency benchmark) is implemented in the `kvm` module;
-  capture and injection backends land in M2/M3.
+  receiver, UDP session, latency benchmark) is implemented in the `kvm` module.
+  Both platform backends now exist: macOS (`CGEventTap` / `CGEventPost`) and
+  Windows (Raw Input + low-level hooks / `SendInput` scancodes). On each host
+  `clip-it kvm probe` and `kvm selftest` pass, but the M2/M3 exit criterion —
+  two machines actually sharing input across screens — has not been verified.
 
 ## Technical Direction
 
@@ -60,6 +63,12 @@ and ports.
   `serde_json`, locks, and logging I/O out of the per-event path. The input wire
   format is hand-rolled little-endian binary; never reuse the length-prefixed
   JSON framing from the transfer module for it.
+- Both KVM backends must filter their own injected events, or A's injection is
+  captured by B and sent back to A as an amplifying loop. macOS tags
+  `EVENT_SOURCE_USER_DATA`; Windows tags `SendInput`'s `dwExtraInfo`, which
+  reappears in Raw Input's `ulExtraInformation`. The system's `LLMHF_INJECTED`
+  flag covers only the hook path — Raw Input does not participate in the hook
+  chain and never sees it.
 - Never commit certificates, pairing secrets, or machine-specific paths.
 
 ## Security and Performance Positioning
