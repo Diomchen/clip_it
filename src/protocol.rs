@@ -7,6 +7,8 @@ pub const DISCOVERY_GROUP: &str = "239.255.42.89";
 pub const DISCOVERY_PORT: u16 = 42_489;
 pub const TRANSFER_PORT: u16 = 42_490;
 pub const TRAY_INSTANCE_PORT: u16 = 42_491;
+/// KVM 输入数据面。独立的 UDP 端口，与文件传输的 TCP 通道完全分离。
+pub const KVM_INPUT_PORT: u16 = 42_492;
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;

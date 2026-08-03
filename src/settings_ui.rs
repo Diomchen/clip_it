@@ -15,7 +15,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    config::{AppConfig, PairedDevice, ReceivePolicy, Settings},
+    config::{AppConfig, KvmSettings, PairedDevice, ReceivePolicy, Settings},
     discovery::{Discovery, Peer},
     transfer::set_peer_connection,
 };
@@ -131,7 +131,7 @@ pub async fn run(config: AppConfig) -> Result<()> {
         }
 
         if target.starts_with("/save?") {
-            let settings = match parse_settings(target) {
+            let settings = match parse_settings(target, &config.settings.kvm) {
                 Ok(settings) => settings,
                 Err(error) => {
                     respond_text(
@@ -336,7 +336,11 @@ fn parse_device_id(target: &str) -> Result<Uuid> {
         .context("设备 ID 无效")
 }
 
-fn parse_settings(target: &str) -> Result<Settings> {
+/// 解析设置页提交的表单。
+///
+/// `current_kvm` 原样带回：设置页目前没有跨屏字段，不透传就会在用户保存其它
+/// 设置时把跨屏配置静默清空。
+fn parse_settings(target: &str, current_kvm: &KvmSettings) -> Result<Settings> {
     let device_name = query_value_decoded(target, "name")?.trim().to_owned();
     let device_emoji = query_value_decoded(target, "emoji")?.trim().to_owned();
     let port = query_value(target, "port")
@@ -355,6 +359,7 @@ fn parse_settings(target: &str) -> Result<Settings> {
         transfer_port: port,
         receive_policy,
         clipboard_sync: query_value(target, "clipboard") == Some("on"),
+        kvm: current_kvm.clone(),
     })
 }
 
@@ -518,6 +523,7 @@ mod tests {
     fn parses_settings_query() {
         let settings = parse_settings(
             "/save?token=x&name=%E5%AE%A2%E5%8E%85+Mac&emoji=%F0%9F%8D%8E&port=43123&policy=trusted-only&clipboard=on",
+            &KvmSettings::default(),
         )
         .unwrap();
         assert_eq!(settings.device_name, "客厅 Mac");
@@ -525,6 +531,24 @@ mod tests {
         assert_eq!(settings.transfer_port, 43_123);
         assert_eq!(settings.receive_policy, ReceivePolicy::TrustedOnly);
         assert!(settings.clipboard_sync);
+    }
+
+    #[test]
+    fn saving_other_settings_preserves_the_cross_screen_config() {
+        // 设置页没有跨屏字段；不透传的话用户改个设备名就会把跨屏配置清空。
+        let configured = KvmSettings {
+            enabled: true,
+            peer_name: "书房 PC".into(),
+            secret: "hunter2".into(),
+            switch_threshold: 8,
+            ..KvmSettings::default()
+        };
+        let settings = parse_settings(
+            "/save?token=x&name=Mac&emoji=%F0%9F%8D%8E&port=43123&policy=confirm&clipboard=on",
+            &configured,
+        )
+        .unwrap();
+        assert_eq!(settings.kvm, configured);
     }
 
     #[test]

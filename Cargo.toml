@@ -30,6 +30,12 @@ clipboard-rs = { version = "0.3.5", default-features = false, features = ["image
 tao = { version = "0.35.3", default-features = false }
 tray-icon = { version = "0.24.1", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# 两者已经由 tao / tray-icon 间接引入，直接依赖不增加二进制体积。
+core-foundation = "0.10"
+# highsierra 提供 CGEventCreateScrollWheelEvent2（高分辨率滚轮注入）。
+core-graphics = { version = "0.25", features = ["highsierra"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-core = "0.59"

@@ -25,6 +25,10 @@ and ports.
   LAN interfaces.
 - The planned milestone list is complete. Future priorities should be driven by
   explicit product requirements rather than inferred here.
+- Cross-screen keyboard/mouse sharing (KVM) is in development against
+  `docs/kvm-design.md`. Milestone M1 (binary input wire protocol, self-healing
+  receiver, UDP session, latency benchmark) is implemented in the `kvm` module;
+  capture and injection backends land in M2/M3.
 
 ## Technical Direction
 
@@ -51,6 +55,11 @@ and ports.
 - File sending/receiving belongs in a transfer module.
 - Windows and macOS context-menu integration belongs in platform-specific
   modules and must be idempotent.
+- KVM input code belongs in the `kvm` module and follows hot-path rules: use
+  dedicated `std::thread`s rather than tokio, and keep heap allocation,
+  `serde_json`, locks, and logging I/O out of the per-event path. The input wire
+  format is hand-rolled little-endian binary; never reuse the length-prefixed
+  JSON framing from the transfer module for it.
 - Never commit certificates, pairing secrets, or machine-specific paths.
 
 ## Security and Performance Positioning
@@ -62,3 +71,10 @@ and ports.
 - A future lightweight device allowlist or confirmation mechanism may prevent
   accidental transfers, but transport encryption is not on the roadmap unless
   the product requirements change.
+- Open question, not yet decided: the KVM input channel carries keystrokes
+  (passwords included) at roughly 576 kbit/s, so the throughput argument above
+  does not apply to it. `docs/kvm-design.md` §9.4 proposes mandatory
+  authentication and encryption for that channel only, leaving file payloads
+  unencrypted. Do not implement either side of this until the product owner
+  decides. Until then the wire format rejects packets carrying the reserved
+  `ENCRYPTED` flag.

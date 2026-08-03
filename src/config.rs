@@ -46,6 +46,53 @@ pub struct Settings {
     pub transfer_port: u16,
     pub receive_policy: ReceivePolicy,
     pub clipboard_sync: bool,
+    /// 跨屏键鼠共享。配置一次即可，之后光标滑到边缘就自动切换。
+    #[serde(default)]
+    pub kvm: KvmSettings,
+}
+
+/// 跨屏键鼠共享的持久化配置。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct KvmSettings {
+    pub enabled: bool,
+    /// 对端设备名。留空表示还没配对端；靠局域网发现按名字解析出地址。
+    pub peer_name: String,
+    /// 本机哪条边通向对端。
+    pub edge: KvmEdgeSetting,
+    /// 共享口令。M5 配对落地前的临时手段，两端必须一致。
+    pub secret: String,
+    /// 贴边后还要继续朝外推多少像素才切换。设为 1 即「碰到边缘立刻切」。
+    pub switch_threshold: i32,
+}
+
+impl Default for KvmSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peer_name: String::new(),
+            edge: KvmEdgeSetting::Right,
+            secret: String::new(),
+            switch_threshold: 24,
+        }
+    }
+}
+
+impl KvmSettings {
+    /// 配置是否完整到可以启动会话。
+    pub fn is_ready(&self) -> bool {
+        self.enabled && !self.peer_name.trim().is_empty() && !self.secret.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum KvmEdgeSetting {
+    Left,
+    #[default]
+    Right,
+    Top,
+    Bottom,
 }
 
 impl Default for Settings {
@@ -56,6 +103,7 @@ impl Default for Settings {
             transfer_port: TRANSFER_PORT,
             receive_policy: ReceivePolicy::Confirm,
             clipboard_sync: true,
+            kvm: KvmSettings::default(),
         }
     }
 }
@@ -336,6 +384,27 @@ fn validate_settings(settings: &Settings) -> Result<()> {
         .contains(&settings.transfer_port)
     {
         bail!("传输端口必须为 1-65535，且不能使用 ClipIt 保留端口");
+    }
+    validate_kvm(&settings.kvm)?;
+    Ok(())
+}
+
+fn validate_kvm(kvm: &KvmSettings) -> Result<()> {
+    let peer = kvm.peer_name.trim();
+    if peer.chars().count() > 48 || peer.chars().any(char::is_control) {
+        bail!("跨屏对端名称最多 48 个字符，且不能包含控制字符");
+    }
+    if kvm.secret.chars().count() > 128 || kvm.secret.chars().any(char::is_control) {
+        bail!("跨屏共享口令最多 128 个字符，且不能包含控制字符");
+    }
+    if !(1..=1000).contains(&kvm.switch_threshold) {
+        bail!("跨屏切换阈值必须为 1-1000 像素");
+    }
+    if kvm.enabled && peer.is_empty() {
+        bail!("启用跨屏共享前必须先指定对端设备名");
+    }
+    if kvm.enabled && kvm.secret.is_empty() {
+        bail!("启用跨屏共享前必须先设置共享口令");
     }
     Ok(())
 }

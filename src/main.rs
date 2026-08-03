@@ -3,6 +3,7 @@ mod config;
 mod confirmation;
 mod discovery;
 mod integration;
+mod kvm;
 mod phone;
 mod picker;
 mod protocol;
@@ -92,6 +93,11 @@ enum Command {
         #[command(subcommand)]
         action: UpdateAction,
     },
+    /// Cross-screen keyboard/mouse sharing (in development; see docs/kvm-design.md).
+    Kvm {
+        #[command(subcommand)]
+        action: KvmAction,
+    },
     #[cfg(target_os = "windows")]
     #[command(hide = true)]
     ShellServer {
@@ -140,6 +146,94 @@ enum UpdateAction {
         #[arg(long, hide = true)]
         parent_pid: Option<u32>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum KvmAction {
+    /// Measure input-path round-trip latency (transport only; see docs/kvm-design.md §13).
+    Bench {
+        /// Peer running `clip-it kvm listen`. Omit to benchmark over loopback.
+        #[arg(long, value_name = "IP:PORT")]
+        to: Option<SocketAddr>,
+        #[arg(long, default_value_t = 10_000)]
+        packets: usize,
+    },
+    /// Run the benchmark echo responder. Measurement only; not an input session.
+    Listen {
+        #[arg(long, default_value_t = protocol::KVM_INPUT_PORT)]
+        port: u16,
+    },
+    /// Check whether this machine can capture and inject input (permissions, backends).
+    Probe,
+    /// Verify capture and injection really work on this machine (moves the cursor by 1px).
+    Selftest,
+    /// Print captured input events live, to verify key mapping by hand.
+    Watch {
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+    },
+    /// Start a cross-screen input session. With no arguments it uses saved settings.
+    Start {
+        /// Peer address. Omit to find the configured peer by name on the LAN.
+        #[arg(long, value_name = "IP:PORT", conflicts_with = "device")]
+        to: Option<SocketAddr>,
+        /// Peer device name, resolved via LAN discovery.
+        #[arg(long, value_name = "NAME", conflicts_with = "to")]
+        device: Option<String>,
+        /// Which edge of this screen leads to the peer.
+        #[arg(long)]
+        edge: Option<KvmEdge>,
+        /// Shared secret. Temporary stand-in for M5 pairing; both ends must match.
+        #[arg(long, value_name = "TEXT")]
+        secret: Option<String>,
+        /// Pixels of sustained outward push needed to cross. Use 1 for instant crossing.
+        #[arg(long)]
+        threshold: Option<i32>,
+        /// Save these settings so future runs need no arguments.
+        #[arg(long)]
+        save: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum KvmEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl From<KvmEdge> for kvm::layout::Edge {
+    fn from(value: KvmEdge) -> Self {
+        match value {
+            KvmEdge::Left => Self::Left,
+            KvmEdge::Right => Self::Right,
+            KvmEdge::Top => Self::Top,
+            KvmEdge::Bottom => Self::Bottom,
+        }
+    }
+}
+
+impl From<KvmEdge> for config::KvmEdgeSetting {
+    fn from(value: KvmEdge) -> Self {
+        match value {
+            KvmEdge::Left => Self::Left,
+            KvmEdge::Right => Self::Right,
+            KvmEdge::Top => Self::Top,
+            KvmEdge::Bottom => Self::Bottom,
+        }
+    }
+}
+
+impl From<config::KvmEdgeSetting> for kvm::layout::Edge {
+    fn from(value: config::KvmEdgeSetting) -> Self {
+        match value {
+            config::KvmEdgeSetting::Left => Self::Left,
+            config::KvmEdgeSetting::Right => Self::Right,
+            config::KvmEdgeSetting::Top => Self::Top,
+            config::KvmEdgeSetting::Bottom => Self::Bottom,
+        }
+    }
 }
 
 #[tokio::main]
@@ -208,6 +302,67 @@ async fn main() -> Result<()> {
                 println!("已验证 v{version}，更新将在 ClipIt 退出后安装");
             }
         },
+        Some(Command::Kvm { action }) => match action {
+            KvmAction::Bench { to, packets } => {
+                let report = tokio::task::spawn_blocking(move || kvm::bench::run(to, packets))
+                    .await
+                    .context("运行 KVM 基准失败")??;
+                println!("{report}");
+                println!(
+                    "注意：该数字只覆盖传输往返，不含捕获与注入开销；对外延迟结论请用 \
+                     docs/kvm-design.md §13 的方法 B 测量。"
+                );
+            }
+            KvmAction::Listen { port } => {
+                tokio::task::spawn_blocking(move || kvm::bench::run_echo(port))
+                    .await
+                    .context("运行 KVM 回显端失败")??;
+            }
+            KvmAction::Probe => {
+                tokio::task::spawn_blocking(probe_kvm)
+                    .await
+                    .context("运行 KVM 自检失败")?;
+            }
+            KvmAction::Selftest => {
+                let report = tokio::task::spawn_blocking(kvm::selftest::run)
+                    .await
+                    .context("运行 KVM 真机自检失败")??;
+                println!(
+                    "  捕获外来事件：{}",
+                    if report.captured_plain {
+                        "通过"
+                    } else {
+                        "失败"
+                    }
+                );
+                println!(
+                    "  过滤自注入事件：{}",
+                    if report.filtered_injected {
+                        "通过"
+                    } else {
+                        "失败（存在注入回环风险）"
+                    }
+                );
+                if !report.passed() {
+                    anyhow::bail!("KVM 真机自检未通过");
+                }
+            }
+            KvmAction::Watch { seconds } => {
+                tokio::task::spawn_blocking(move || kvm::selftest::watch(seconds))
+                    .await
+                    .context("运行 KVM 输入监听失败")??;
+            }
+            KvmAction::Start {
+                to,
+                device,
+                edge,
+                secret,
+                threshold,
+                save,
+            } => {
+                start_kvm(&config, to, device, edge, secret, threshold, save).await?;
+            }
+        },
         #[cfg(target_os = "windows")]
         Some(Command::ShellServer { com_arguments }) => {
             let _ = com_arguments;
@@ -216,6 +371,112 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// 启动跨屏会话。命令行参数优先，缺省的部分从已保存的设置里取。
+///
+/// 目标是「配置一次，之后不再需要指令」：对端只记名字，地址每次靠局域网发现解析，
+/// 换了 DHCP 地址也不用改配置。
+async fn start_kvm(
+    config: &AppConfig,
+    to: Option<SocketAddr>,
+    device: Option<String>,
+    edge: Option<KvmEdge>,
+    secret: Option<String>,
+    threshold: Option<i32>,
+    save: bool,
+) -> Result<()> {
+    let saved = &config.settings.kvm;
+    let peer_name = device.unwrap_or_else(|| saved.peer_name.clone());
+    let secret = secret.unwrap_or_else(|| saved.secret.clone());
+    let edge_setting = edge.map_or(saved.edge, Into::into);
+    let switch_threshold = threshold.unwrap_or(saved.switch_threshold);
+
+    if secret.is_empty() {
+        anyhow::bail!("缺少共享口令：请用 --secret 指定，或先在设置里保存");
+    }
+
+    if save {
+        let mut settings = config.settings.clone();
+        settings.kvm = config::KvmSettings {
+            enabled: true,
+            peer_name: peer_name.clone(),
+            edge: edge_setting,
+            secret: secret.clone(),
+            switch_threshold,
+        };
+        config.save_settings(&settings)?;
+        println!("已保存跨屏设置，以后直接运行 `clip-it kvm start` 即可。");
+    }
+
+    let peer = match to {
+        Some(address) => address,
+        None => resolve_kvm_peer(&peer_name, config.identity.id).await?,
+    };
+
+    let options = kvm::run::Options {
+        peer,
+        // 对端设备 ID 由 M5 的配对流程提供；当前从地址派生一个稳定值，
+        // 只用于拓扑里区分链接，不参与任何信任判断。
+        peer_id: kvm::run::peer_id_from_addr(peer),
+        edge: edge_setting.into(),
+        key: kvm::run::key_from_secret(&secret),
+        session_id: rand_session_id(),
+        switch_threshold,
+    };
+    eprintln!("警告：共享口令是 M5 配对落地前的临时手段，不做密钥交换也不防中间人。");
+    tokio::task::spawn_blocking(move || kvm::run::run(options))
+        .await
+        .context("运行 KVM 会话失败")??;
+    Ok(())
+}
+
+/// 用现有的局域网发现按设备名找到对端，并换算到 KVM 输入端口。
+async fn resolve_kvm_peer(name: &str, own_id: uuid::Uuid) -> Result<SocketAddr> {
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!("缺少对端设备：请用 --device NAME 或 --to IP:PORT 指定，或先在设置里保存");
+    }
+    let peers = discover(Duration::from_secs(3), own_id).await?;
+    let peer = peers
+        .into_iter()
+        .find(|peer| peer.name.eq_ignore_ascii_case(name))
+        .with_context(|| format!("局域网上未发现设备 {name}；请确认对方正在运行 ClipIt"))?;
+    Ok(SocketAddr::new(peer.addr.ip(), protocol::KVM_INPUT_PORT))
+}
+
+/// 会话 ID 只需要在对端重启时发生变化，用来让接收端复位累计量与按键状态。
+fn rand_session_id() -> u16 {
+    let id = uuid::Uuid::new_v4();
+    let bytes = id.as_bytes();
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+/// 检查本机能否捕获与注入输入，并把不满足的前置条件说清楚。
+fn probe_kvm() {
+    println!("ClipIt KVM 自检");
+
+    match kvm::inject::platform::new_inject() {
+        Ok(_) => println!("  注入后端：可用"),
+        Err(error) => println!("  注入后端：不可用 — {error:#}"),
+    }
+
+    let (producer, _consumer) = kvm::ring::channel(256);
+    let suppress = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    match kvm::capture::platform::new_capture(suppress) {
+        Ok(mut capture) => match capture.start(producer) {
+            Ok(()) => {
+                // 立刻停掉：自检只验证权限与后端可用，不接管任何输入。
+                capture.stop();
+                println!("  捕获后端：可用（辅助功能与输入监控已授权）");
+            }
+            Err(error) => println!("  捕获后端：不可用 — {error:#}"),
+        },
+        Err(error) => println!("  捕获后端：不可用 — {error:#}"),
+    }
+
+    #[cfg(target_os = "macos")]
+    println!("  提示：密码框等启用 Secure Input 的场景下按键无法被捕获，这是系统限制。");
 }
 
 async fn serve(config: AppConfig, policy: ReceivePolicy) -> Result<()> {
@@ -228,6 +489,19 @@ async fn serve(config: AppConfig, policy: ReceivePolicy) -> Result<()> {
     if config.settings.clipboard_sync {
         clipboard::start(config.clone(), clipboard.clone())?;
         println!("文本及文件剪贴板自动同步已开启");
+    }
+    if config.settings.kvm.is_ready() {
+        // 跨屏共享失败不能影响文件传输，因此单独跑一个任务并只记录错误。
+        let kvm_config = config.clone();
+        tokio::spawn(async move {
+            println!(
+                "正在启动跨屏键鼠共享，对端 {}",
+                kvm_config.settings.kvm.peer_name
+            );
+            if let Err(error) = start_kvm(&kvm_config, None, None, None, None, None, false).await {
+                eprintln!("跨屏键鼠共享启动失败: {error:#}");
+            }
+        });
     }
     let discovery = Discovery::new(config.identity.clone(), config.paired_devices.clone())?;
     tokio::try_join!(
