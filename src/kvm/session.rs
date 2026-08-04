@@ -29,6 +29,13 @@ use super::{
 /// 被控端多久收不到包就自行放开一切。
 pub const WATCHDOG_TIMEOUT_MICROS: u64 = 500_000;
 
+/// 控制端多久收不到对端回应就把焦点收回本机。
+///
+/// 比被控端的超时宽松：控制端只在切走之后才开始计时，而对端可能正忙于建立会话。
+/// 但绝不能没有上限——对端没启动、崩溃或掉线时，本机输入会被一直抑制着发进虚空，
+/// 用户除了记得夺回热键之外没有任何出路。
+pub const PEER_SILENCE_TIMEOUT_MICROS: u64 = 1_000_000;
+
 /// 双击同一个 Ctrl 的最大间隔，超过就不算热键。
 pub const HOTKEY_WINDOW_MICROS: u64 = 300_000;
 
@@ -64,6 +71,13 @@ pub struct Session<T: Transport, B: Inject, S: Suppressor> {
     local_held: [u8; KEYFRAME_LEN],
     /// 最近一次收到对端输入包的时刻；仅用于看门狗判活。
     last_inbound_micros: Option<u64>,
+    /// 最近一次收到对端**任何**有效包的时刻。
+    ///
+    /// 与 `last_inbound_micros` 的区别：那个会被接收端看门狗清空（用来表达
+    /// 「已经不算被控了」），这个不会，因此控制端可以拿它判断对端是否还活着。
+    last_peer_micros: Option<u64>,
+    /// 本机接管对端的时刻，作为对端沉默计时的起点。
+    took_over_micros: u64,
     /// 是否接受对端的输入。
     ///
     /// 把焦点交还之后必须置否：此时对端已经拿回控制权，而链路上还可能有在途的
@@ -93,6 +107,8 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             suppressor,
             local_held: [0; KEYFRAME_LEN],
             last_inbound_micros: None,
+            last_peer_micros: None,
+            took_over_micros: 0,
             accepting_input: true,
             last_ctrl_release_micros: None,
         }
@@ -119,7 +135,7 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         }
 
         match self.focus {
-            Focus::Local => self.handle_local(event),
+            Focus::Local => self.handle_local(event, now_micros),
             Focus::Remote(_) => self.forward(event),
         }
     }
@@ -136,6 +152,7 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             return Ok(());
         }
         self.last_inbound_micros = Some(now_micros);
+        self.last_peer_micros = Some(now_micros);
 
         for action in actions {
             // 焦点交接不是可注入的输入，必须在到达注入器之前拦下来。
@@ -213,6 +230,18 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         }
 
         if matches!(self.focus, Focus::Remote(_)) {
+            // 控制端的对称保护：对端一直不吭声就把焦点收回来。没有这一条，
+            // 对端未启动或掉线时本机输入会被无限期抑制并发进虚空，用户只能靠
+            // 记得夺回热键自救。
+            let last_heard = self.last_peer_micros.unwrap_or(self.took_over_micros);
+            if now_micros.saturating_sub(last_heard) >= PEER_SILENCE_TIMEOUT_MICROS {
+                eprintln!("对端超过 1 秒没有回应，已把控制权收回本机");
+                return self.return_to_local();
+            }
+            self.emit(&[], net::heartbeat_flags())?;
+        } else if self.is_controlled() {
+            // 被控端回一个心跳。控制端据此判断本机还活着；不回的话上面那条
+            // 保护就永远看不到证据，会在正常使用中误把焦点收回去。
             self.emit(&[], net::heartbeat_flags())?;
         }
         Ok(())
@@ -231,7 +260,7 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         Ok(())
     }
 
-    fn handle_local(&mut self, event: CaptureEvent) -> Result<()> {
+    fn handle_local(&mut self, event: CaptureEvent, now_micros: u64) -> Result<()> {
         let CaptureEvent::Motion { dx, dy } = event else {
             // 焦点在本机时，除了移动之外的事件由操作系统自己处理，不需要我们做什么。
             return Ok(());
@@ -240,14 +269,17 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         match self.layout.advance(i32::from(dx), i32::from(dy)) {
             Decision::Stay => Ok(()),
             Decision::Prewarm { .. } => self.emit(&[], super::wire::flags::PREWARM),
-            Decision::Switch { peer, edge, .. } => self.switch_to(peer, edge),
+            Decision::Switch { peer, edge, .. } => self.switch_to(peer, edge, now_micros),
         }
     }
 
     /// 切换到对端。这是整个状态机里最容易出错的一步。
-    fn switch_to(&mut self, peer: Uuid, edge: Edge) -> Result<()> {
+    fn switch_to(&mut self, peer: Uuid, edge: Edge, now_micros: u64) -> Result<()> {
         self.focus = Focus::Remote(peer);
         self.suppressor.set_suppress(true);
+        // 对端沉默计时从接管这一刻起算。
+        self.took_over_micros = now_micros;
+        self.last_peer_micros = None;
 
         // 1. 把本机物理按下的键在本机放开，否则抬起事件会被抑制吞掉，
         //    本机的操作系统会永远认为它们还按着。
@@ -954,6 +986,99 @@ mod tests {
         let bytes = peer_sender.build(&[resumed], 0).unwrap().to_vec();
         harness.session.on_packet(&bytes, 0).unwrap();
         assert_eq!(*harness.injected_keys.lock().unwrap(), vec![(0x05, true)]);
+    }
+
+    #[test]
+    fn a_silent_peer_gets_the_focus_taken_back() {
+        // 对端没启动时最容易撞上：切过去之后本机输入被抑制着发进虚空，
+        // 没有这条保护，用户只能靠记得夺回热键自救。
+        let mut harness = harness();
+        push_across(&mut harness);
+        assert_eq!(harness.session.focus(), Focus::Remote(harness.peer));
+
+        harness
+            .session
+            .tick(PEER_SILENCE_TIMEOUT_MICROS - 1)
+            .unwrap();
+        assert_eq!(
+            harness.session.focus(),
+            Focus::Remote(harness.peer),
+            "还没到超时就收回焦点会让正常使用被打断"
+        );
+
+        harness.session.tick(PEER_SILENCE_TIMEOUT_MICROS).unwrap();
+        assert_eq!(harness.session.focus(), Focus::Local);
+        assert_eq!(
+            harness.suppress_states.lock().unwrap().last(),
+            Some(&false),
+            "收回焦点必须同时解除本机输入抑制"
+        );
+    }
+
+    #[test]
+    fn a_replying_peer_keeps_the_focus() {
+        let mut harness = harness();
+        push_across(&mut harness);
+
+        // 对端持续回心跳：焦点必须一直留在对端，否则正常使用会被莫名打断。
+        let mut peer_sender = Sender::new(60, KEY);
+        for step in 1..8_u64 {
+            let now = step * (PEER_SILENCE_TIMEOUT_MICROS / 2);
+            let bytes = peer_sender.build(&[], 0).unwrap().to_vec();
+            harness.session.on_packet(&bytes, now).unwrap();
+            harness.session.tick(now).unwrap();
+        }
+        assert_eq!(harness.session.focus(), Focus::Remote(harness.peer));
+    }
+
+    #[test]
+    fn a_controlled_session_answers_with_heartbeats() {
+        // 被控端不回心跳的话，控制端那条保护永远看不到证据，
+        // 会在正常使用中把焦点误收回去。
+        let mut harness = harness();
+        let mut peer_sender = Sender::new(61, KEY);
+        let bytes = peer_sender.build(&[], 0).unwrap().to_vec();
+        harness.session.on_packet(&bytes, 0).unwrap();
+        assert!(harness.session.is_controlled());
+
+        harness.packets.lock().unwrap().clear();
+        harness.session.tick(1_000).unwrap();
+        assert_eq!(
+            harness.packets.lock().unwrap().len(),
+            1,
+            "被控期间每次 tick 都要回一个心跳"
+        );
+    }
+
+    #[test]
+    fn an_idle_local_session_stays_quiet() {
+        // 既不控制别人也没被控时不该发包，否则空闲链路上会有无谓流量。
+        let mut harness = harness();
+        harness.session.tick(1_000).unwrap();
+        harness.session.tick(500_000).unwrap();
+        assert!(harness.packets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn taking_over_restarts_the_silence_timer() {
+        // 计时起点必须是「接管那一刻」而不是会话开始，否则切过去就立刻超时。
+        let mut harness = harness();
+        harness.session.layout.place(Cursor { x: 1919, y: 500 });
+        let late = PEER_SILENCE_TIMEOUT_MICROS * 5;
+        for _ in 0..3 {
+            harness
+                .session
+                .on_capture(CaptureEvent::Motion { dx: 10, dy: 0 }, late)
+                .unwrap();
+        }
+        assert_eq!(harness.session.focus(), Focus::Remote(harness.peer));
+
+        harness.session.tick(late + 1).unwrap();
+        assert_eq!(
+            harness.session.focus(),
+            Focus::Remote(harness.peer),
+            "刚接管就被判沉默超时说明计时起点用错了"
+        );
     }
 
     #[test]
