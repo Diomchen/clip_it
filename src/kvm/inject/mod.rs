@@ -35,6 +35,13 @@ pub trait Inject: Send {
     fn key(&mut self, hid: u16, down: bool) -> Result<()>;
     /// 把光标直接放到指定绝对位置。焦点交接进入本机时调用。
     fn warp(&mut self, x: i32, y: i32) -> Result<()>;
+
+    /// 显示或隐藏本机光标。
+    ///
+    /// 焦点在对端时本机光标该消失——用户正看着对面那一个，两个都亮着会分不清
+    /// 哪个是活的。实现必须保证任何退出路径都恢复可见，和「绝不让键鼠被永久
+    /// 锁死」同等对待（`docs/kvm-design.md` §16.4）。
+    fn set_cursor_visible(&mut self, visible: bool) -> Result<()>;
 }
 
 /// 让装箱后的后端也能直接用作 [`Injector`] 的后端。
@@ -57,6 +64,10 @@ impl Inject for Box<dyn Inject> {
 
     fn warp(&mut self, x: i32, y: i32) -> Result<()> {
         (**self).warp(x, y)
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+        (**self).set_cursor_visible(visible)
     }
 }
 
@@ -116,6 +127,10 @@ impl<B: Inject> Injector<B> {
     /// 绝对落位，带上供原始位移消费者使用的增量。
     pub fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
         self.backend.mouse_to(x, y, dx, dy)
+    }
+
+    pub fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+        self.backend.set_cursor_visible(visible)
     }
 
     fn key(&mut self, hid: u16, down: bool) -> Result<()> {
@@ -201,6 +216,7 @@ mod tests {
         Wheel(i16, bool),
         Key(u16, bool),
         Warp(i32, i32),
+        Cursor(bool),
     }
 
     #[derive(Default)]
@@ -235,6 +251,11 @@ mod tests {
 
         fn warp(&mut self, x: i32, y: i32) -> Result<()> {
             self.calls.push(Call::Warp(x, y));
+            Ok(())
+        }
+
+        fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+            self.calls.push(Call::Cursor(visible));
             Ok(())
         }
     }

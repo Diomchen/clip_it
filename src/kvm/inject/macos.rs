@@ -27,6 +27,9 @@ pub struct MacInject {
     height: f64,
     /// 当前按下的鼠标按钮，决定移动事件该用 Moved 还是 Dragged。
     pressed: Option<CGMouseButton>,
+    /// 光标是否已被本进程隐藏。`CGDisplayHideCursor` 是引用计数的，
+    /// 多调一次隐藏就要多调一次显示才能恢复，因此必须自己记账。
+    cursor_hidden: bool,
 }
 
 // SAFETY: `CGEventSource` 是不可变的 CoreFoundation 对象，Quartz Event Services
@@ -50,6 +53,7 @@ impl MacInject {
             width: bounds.size.width,
             height: bounds.size.height,
             pressed: None,
+            cursor_hidden: false,
         })
     }
 
@@ -155,5 +159,34 @@ impl Inject for MacInject {
 
     fn warp(&mut self, x: i32, y: i32) -> Result<()> {
         self.warp_to(f64::from(x), f64::from(y))
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+        // 已经是目标状态就跳过：引用计数多加一次就要多减一次才能恢复。
+        if visible != self.cursor_hidden {
+            return Ok(());
+        }
+        let display = CGDisplay::main();
+        if visible {
+            display
+                .show_cursor()
+                .map_err(|error| anyhow::anyhow!("显示光标失败: {error:?}"))?;
+        } else {
+            display
+                .hide_cursor()
+                .map_err(|error| anyhow::anyhow!("隐藏光标失败: {error:?}"))?;
+        }
+        self.cursor_hidden = !visible;
+        Ok(())
+    }
+}
+
+impl Drop for MacInject {
+    fn drop(&mut self) {
+        // 进程退出、panic 展开、调用方忘记恢复——任何一条路径都不能把用户留在
+        // 「光标不见了」的状态里。
+        if self.cursor_hidden {
+            let _ = CGDisplay::main().show_cursor();
+        }
     }
 }

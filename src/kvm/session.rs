@@ -239,6 +239,7 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             self.focus = Focus::Local;
             self.suppressor.set_suppress(false);
         }
+        self.injector.set_cursor_visible(true)?;
         self.injector.warp(entry.x, entry.y)
     }
 
@@ -289,21 +290,22 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
                 return self.return_to_local();
             }
             self.emit(&[], net::heartbeat_flags())?;
-        } else if self.is_controlled() {
-            // 被控端回一个心跳。控制端据此判断本机还活着；不回的话上面那条
-            // 保护就永远看不到证据，会在正常使用中误把焦点收回去。
-            self.emit(&[], net::heartbeat_flags())?;
-        } else if self
-            .last_keepalive_micros
-            .is_none_or(|last| now_micros.saturating_sub(last) >= KEEPALIVE_INTERVAL_MICROS)
-        {
-            // 空闲保活。它回答的是「对端在不在」——没有这个，程序对对端一无所知，
-            // 只能等把焦点交出去之后靠超时才发现对方根本没运行，而那一秒里用户
-            // 的输入是死的。顺带保持链路热、NAT/ARP 表新鲜（§7.2）。
+        } else if self.keepalive_due(now_micros) {
+            // 被控端回一个心跳，或空闲时主动探活。前者让控制端知道本机还活着——
+            // 不回的话上面那条保护永远看不到证据，会在正常使用中误把焦点收回去；
+            // 后者回答「对端在不在」，边缘要不要交出焦点就靠它。
+            //
+            // 两者都必须限速。`tick()` 每 10 ms 跑一次，不限速就是 100 包/秒，
+            // 而 200 ms 一次已经足够判活。
             self.last_keepalive_micros = Some(now_micros);
             self.emit(&[], net::heartbeat_flags())?;
         }
         Ok(())
+    }
+
+    fn keepalive_due(&self, now_micros: u64) -> bool {
+        self.last_keepalive_micros
+            .is_none_or(|last| now_micros.saturating_sub(last) >= KEEPALIVE_INTERVAL_MICROS)
     }
 
     /// 无条件把焦点收回本机。热键、看门狗与用户操作都走这里。
@@ -316,7 +318,7 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         self.focus = Focus::Local;
         self.suppressor.set_suppress(false);
         self.layout.place(self.layout.cursor());
-        Ok(())
+        self.injector.set_cursor_visible(true)
     }
 
     fn handle_local(&mut self, event: CaptureEvent, now_micros: u64) -> Result<()> {
@@ -387,6 +389,11 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         self.emit(&events, super::wire::flags::KEYFRAME)?;
         self.focus = Focus::Remote(peer);
         self.suppressor.set_suppress(true);
+        // 焦点在对端时本机光标该消失：用户正看着对面那一个，两个都亮着会分不清
+        // 哪个是活的。失败不致命，不能因此中断切换。
+        if let Err(error) = self.injector.set_cursor_visible(false) {
+            eprintln!("隐藏本机光标失败: {error:#}");
+        }
         // 对端沉默计时从接管这一刻起算。
         self.took_over_micros = now_micros;
         self.last_peer_micros = None;
@@ -555,6 +562,7 @@ mod tests {
         keys: Arc<Mutex<Vec<(u16, bool)>>>,
         warps: Arc<Mutex<Vec<(i32, i32)>>>,
         landings: Arc<Mutex<Vec<(i32, i32)>>>,
+        cursor_visible: Arc<Mutex<Vec<bool>>>,
     }
 
     impl Inject for RecordingInject {
@@ -576,6 +584,10 @@ mod tests {
             self.warps.lock().unwrap().push((x, y));
             Ok(())
         }
+        fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+            self.cursor_visible.lock().unwrap().push(visible);
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -595,6 +607,7 @@ mod tests {
         injected_keys: Arc<Mutex<Vec<(u16, bool)>>>,
         warps: Arc<Mutex<Vec<(i32, i32)>>>,
         landings: Arc<Mutex<Vec<(i32, i32)>>>,
+        cursor_visible: Arc<Mutex<Vec<bool>>>,
         suppress_states: Arc<Mutex<Vec<bool>>>,
         peer: Uuid,
         /// 模拟一个持续存在的对端。每次新建会让 seq 从头开始，
@@ -620,6 +633,7 @@ mod tests {
         let injected_keys = Arc::new(Mutex::new(Vec::new()));
         let warps = Arc::new(Mutex::new(Vec::new()));
         let landings = Arc::new(Mutex::new(Vec::new()));
+        let cursor_visible = Arc::new(Mutex::new(Vec::new()));
         let suppress_states = Arc::new(Mutex::new(Vec::new()));
         let session = Session::new(
             layout,
@@ -629,6 +643,7 @@ mod tests {
                 keys: Arc::clone(&injected_keys),
                 warps: Arc::clone(&warps),
                 landings: Arc::clone(&landings),
+                cursor_visible: Arc::clone(&cursor_visible),
             }),
             RecordingTransport {
                 packets: Arc::clone(&packets),
@@ -643,6 +658,7 @@ mod tests {
             injected_keys,
             warps,
             landings,
+            cursor_visible,
             suppress_states,
             peer,
             peer_link: Sender::new(999, KEY),
@@ -1354,6 +1370,61 @@ mod tests {
                 .iter()
                 .any(|event| event.code == 0xE1 && event.kind != EventKind::Focus),
             "上次跨屏已经放开的键不该在下次跨屏时又被当成按着"
+        );
+    }
+
+    #[test]
+    fn the_local_cursor_hides_while_the_peer_has_focus() {
+        // 焦点在对端时两个屏幕上都亮着光标的话，用户分不清哪个是活的。
+        let mut harness = harness();
+        push_across(&mut harness);
+        assert_eq!(
+            *harness.cursor_visible.lock().unwrap(),
+            vec![false],
+            "切走时必须隐藏本机光标"
+        );
+
+        harness.session.return_to_local().unwrap();
+        assert_eq!(
+            harness.cursor_visible.lock().unwrap().last(),
+            Some(&true),
+            "焦点回来必须恢复光标"
+        );
+    }
+
+    #[test]
+    fn a_peer_handoff_also_restores_the_cursor() {
+        // 对端主动把焦点交回来时同样要恢复，不能只在热键那条路上恢复。
+        let mut harness = harness();
+        push_across(&mut harness);
+        harness.cursor_visible.lock().unwrap().clear();
+
+        let handoff = harness.peer_link.stage(
+            EventKind::Focus,
+            0,
+            Edge::Right.index() << state::EDGE_SHIFT,
+        );
+        let bytes = harness.peer_link.build(&[handoff], 0).unwrap().to_vec();
+        harness.session.on_packet(&bytes, 0).unwrap();
+        assert_eq!(*harness.cursor_visible.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn a_controlled_session_rate_limits_its_heartbeats() {
+        // tick() 每 10 ms 跑一次，不限速就是 100 包/秒。
+        let mut harness = harness();
+        let bytes = harness.peer_link.build(&[], 0).unwrap().to_vec();
+        harness.session.on_packet(&bytes, 0).unwrap();
+        assert!(harness.session.is_controlled());
+
+        harness.packets.lock().unwrap().clear();
+        for step in 0..10_u64 {
+            harness.session.tick(step * 10_000).unwrap();
+        }
+        assert_eq!(
+            harness.packets.lock().unwrap().len(),
+            1,
+            "100 ms 内只该发一个心跳"
         );
     }
 

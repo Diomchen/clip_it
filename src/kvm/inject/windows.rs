@@ -149,6 +149,17 @@ impl Inject for WinInject {
         })
     }
 
+    fn set_cursor_visible(&mut self, _visible: bool) -> Result<()> {
+        // Windows 上由捕获侧统一管理：抑制期间它把光标停到屏幕角落并钳在 1×1
+        // 矩形里（`capture/windows.rs`）。
+        //
+        // 这里不做事是有意的。`ShowCursor(FALSE)` 只作用于本线程的消息队列，
+        // 对别的进程无效；`SetSystemCursor` 换透明光标虽然全局生效，但进程一崩
+        // 整机光标就一直空白，只能重登恢复——那违反「绝不把机器留在坏状态」的
+        // 底线（`docs/kvm-design.md` §16.4）。
+        Ok(())
+    }
+
     fn warp(&mut self, x: i32, y: i32) -> Result<()> {
         // 捕获线程在抑制期间把光标钉在 1×1 矩形里，而它要到下一个轮询步长才会
         // 解除（最长 8 ms）。`SetCursorPos` 受当前 clip 矩形约束，此刻直接调用会

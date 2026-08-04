@@ -48,16 +48,16 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                DispatchMessageW, GetClipCursor, GetCursorPos, HHOOK, HWND_MESSAGE,
-                KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+                DispatchMessageW, GetClipCursor, GetCursorPos, GetSystemMetrics, HHOOK,
+                HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
                 MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
                 PostThreadMessageW, QS_ALLINPUT, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
                 RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_DOWN,
                 RI_MOUSE_BUTTON_2_UP, RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP,
                 RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN,
-                RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, RegisterClassW,
-                SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WNDCLASSW,
+                RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, RegisterClassW, SM_CXSCREEN,
+                SM_CYSCREEN, SetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+                WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WNDCLASSW,
             },
         },
     },
@@ -408,6 +408,8 @@ fn class_name() -> Result<windows::core::PCWSTR> {
 /// 因此停止与光标钉住都不依赖任何一条消息必须送达。
 fn pump(stopping: &AtomicBool, suppress: &AtomicBool) {
     let mut pinned: Option<RECT> = None;
+    // 抑制开始前光标在哪，解除时放回去。
+    let mut parked_from: Option<POINT> = None;
     while !stopping.load(Ordering::Acquire) {
         let mut message = MSG::default();
         // 抽干队列。不调用 TranslateMessage：仅消息窗口不需要字符翻译。
@@ -418,7 +420,10 @@ fn pump(stopping: &AtomicBool, suppress: &AtomicBool) {
         // 钩子已经吞掉了移动事件；钉住光标是钩子被系统跳过
         // （`LowLevelHooksTimeout`）时的兜底，防止本机指针跟着漂移。
         match (suppress.load(Ordering::Relaxed), pinned) {
-            (true, None) => pinned = pin_cursor(),
+            (true, None) => {
+                parked_from = current_cursor();
+                pinned = pin_cursor();
+            }
             // 每轮重新断言，而不是只在抑制状态翻转时钉一次：注入侧的 `warp()`
             // 会主动解除 clip（否则落点会被钳住），只靠边沿触发的话 clip 一去
             // 不回，本机指针就会在抑制期间跟着漂。断言时复用最初钉住的矩形而不
@@ -427,6 +432,10 @@ fn pump(stopping: &AtomicBool, suppress: &AtomicBool) {
             (false, Some(_)) => {
                 pinned = None;
                 let _ = unsafe { ClipCursor(None) };
+                if let Some(point) = parked_from.take() {
+                    // 放回抑制开始前的位置：停到角落是为了不碍眼，不是要挪走它。
+                    let _ = unsafe { SetCursorPos(point.x, point.y) };
+                }
             }
             (false, None) => {}
         }
@@ -437,15 +446,32 @@ fn pump(stopping: &AtomicBool, suppress: &AtomicBool) {
     }
     if pinned.is_some() {
         let _ = unsafe { ClipCursor(None) };
+        if let Some(point) = parked_from {
+            let _ = unsafe { SetCursorPos(point.x, point.y) };
+        }
     }
 }
 
-/// 把光标钉在当前位置的 1×1 矩形里，返回钉住的矩形。
-fn pin_cursor() -> Option<RECT> {
+fn current_cursor() -> Option<POINT> {
     let mut point = POINT::default();
-    if unsafe { GetCursorPos(&mut point) }.is_err() {
-        return None;
-    }
+    // SAFETY: 输出缓冲是本地变量。
+    unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
+}
+
+/// 把光标停到屏幕右下角并钉在 1×1 矩形里，返回钉住的矩形。
+///
+/// 停到角落是 Windows 上「隐藏光标」的安全做法：焦点在对端时本机光标该消失，
+/// 但 `SetSystemCursor` 换透明光标会在进程崩溃后让整机没有光标，代价太大
+/// （`docs/kvm-design.md` §16.4）。停到角落只留下 1 px 痕迹，且随时可恢复。
+fn pin_cursor() -> Option<RECT> {
+    // SAFETY: 纯值参数的查询。
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let corner = POINT {
+        x: (width - 1).max(0),
+        y: (height - 1).max(0),
+    };
+    let _ = unsafe { SetCursorPos(corner.x, corner.y) };
+    let point = current_cursor().unwrap_or(corner);
     let rect = RECT {
         left: point.x,
         top: point.y,
