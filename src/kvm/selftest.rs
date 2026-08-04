@@ -88,7 +88,8 @@ pub fn run() -> Result<Report> {
     for round in 0..FILTER_ROUNDS {
         // 每轮换一个位移量，避免上一轮的残留事件被算进这一轮。
         let probe = PROBE_DELTAS[round % PROBE_DELTAS.len()];
-        inject.mouse_move(probe, 0)?;
+        let (cx, cy) = cursor_position();
+        inject.mouse_to(cx + probe, cy, probe, 0)?;
         thread::sleep(ROUND_SETTLE);
         let leaked = drain(&consumer)
             .iter()
@@ -98,8 +99,8 @@ pub fn run() -> Result<Report> {
         if leaked_min == 0 {
             break; // 已经拿到决定性证据，不必再跑后面的轮。
         }
-        // 把光标挪回去，避免多轮下来累积偏移。
-        inject.mouse_move(-probe, 0)?;
+        // 把光标挪回原处。
+        inject.mouse_to(cx, cy, -probe, 0)?;
         thread::sleep(ROUND_SETTLE);
         drain(&consumer);
     }
@@ -240,6 +241,43 @@ fn key_label(hid: u16) -> &'static str {
         super::keymap::usage::RIGHT_GUI => "（右 Command）",
         _ => "",
     }
+}
+
+/// 读取当前光标位置。自检要在原地附近做微小移动，用完再放回去。
+#[cfg(target_os = "macos")]
+fn cursor_position() -> (i32, i32) {
+    use core_graphics::{
+        event::CGEvent,
+        event_source::{CGEventSource, CGEventSourceStateID},
+    };
+
+    let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return (0, 0);
+    };
+    match CGEvent::new(source) {
+        Ok(event) => {
+            let point = event.location();
+            (point.x as i32, point.y as i32)
+        }
+        Err(()) => (0, 0),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cursor_position() -> (i32, i32) {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+
+    let mut point = POINT::default();
+    // SAFETY: 输出缓冲是本地变量。
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return (0, 0);
+    }
+    (point.x, point.y)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn cursor_position() -> (i32, i32) {
+    (0, 0)
 }
 
 /// 直接向系统查询某颗键当前是否按下。

@@ -23,7 +23,7 @@ use super::{
     keymap::usage,
     layout::{Cursor, Decision, Edge, Layout},
     net::{self, Sender},
-    wire::{Action, EventKind, KEYFRAME_LEN, MAX_EVENTS, state},
+    wire::{Action, EventKind, KEYFRAME_LEN, MAX_EVENTS, POSITION_SCALE, state},
 };
 
 /// 被控端多久收不到包就自行放开一切。
@@ -88,6 +88,11 @@ pub struct Session<T: Transport, B: Inject, S: Suppressor> {
     took_over_micros: u64,
     /// 上一次发出空闲保活的时刻；`None` 表示还没发过。
     last_keepalive_micros: Option<u64>,
+    /// 像素位移换算成归一化单位时的余数，逐次累加而不是直接丢弃。
+    ///
+    /// 1920 宽的屏幕上 1 px 约合 34.1 个归一化单位，整数除法每次丢掉 0.1，
+    /// 约 0.3% 的系统性偏差——那正是我们要消除的漂移，不能在换算这一步又引进来。
+    motion_remainder: (i32, i32),
     /// 是否接受对端的输入。
     ///
     /// 把焦点交还之后必须置否：此时对端已经拿回控制权，而链路上还可能有在途的
@@ -120,6 +125,7 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             last_peer_micros: None,
             took_over_micros: 0,
             last_keepalive_micros: None,
+            motion_remainder: (0, 0),
             accepting_input: true,
             last_ctrl_release_micros: None,
         }
@@ -194,14 +200,30 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             if !self.accepting_input {
                 continue;
             }
-            self.injector.apply(action)?;
-            // 被控期间也要跟踪光标，否则光标顶到本机边缘时无法把焦点交还，
-            // 用户就只能靠热键回去。
-            if let Action::MouseMove { dx, dy } = action {
-                self.track_injected_motion(dx, dy)?;
+            if let Action::MouseTo { x, y, dx, dy } = action {
+                self.land_cursor(x, y, dx, dy)?;
+                continue;
             }
+            self.injector.apply(action)?;
         }
         Ok(())
+    }
+
+    /// 把归一化的绝对位置换算成本机像素并落位。
+    ///
+    /// 换算在会话层做而不是注入层：只有这里知道本机屏幕尺寸，而两端分辨率不同
+    /// 正是要用归一化坐标的原因。
+    fn land_cursor(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+        let screen = self.layout.screen();
+        let px = scale_to_pixels(x, screen.width);
+        let py = scale_to_pixels(y, screen.height);
+        let pixel_dx = scale_to_pixels(dx, screen.width);
+        let pixel_dy = scale_to_pixels(dy, screen.height);
+        self.injector.mouse_to(px, py, pixel_dx, pixel_dy)?;
+        // 被控期间也要跟踪光标，否则光标顶到本机边缘时无法把焦点交还，用户就
+        // 只能靠热键回去。用**真实**位移而不是落点差值：落点被钳在屏幕内，
+        // 顶到边缘后差值恒为 0，「还在朝外推」这个信号就没了。
+        self.track_injected_motion(pixel_dx, pixel_dy)
     }
 
     /// 对端把控制权交给了本机。
@@ -374,7 +396,8 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
     fn forward(&mut self, event: CaptureEvent) -> Result<()> {
         match event {
             CaptureEvent::Motion { dx, dy } => {
-                self.sender.accumulate_motion(i32::from(dx), i32::from(dy));
+                let (nx, ny) = self.normalize_motion(i32::from(dx), i32::from(dy));
+                self.sender.move_by(nx, ny);
                 self.emit(&[], 0)
             }
             CaptureEvent::Button { button, down } => {
@@ -404,6 +427,15 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
                 self.emit(&[staged], 0)
             }
         }
+    }
+
+    /// 本机像素位移 → 归一化单位，余数累加不丢弃。
+    fn normalize_motion(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        let screen = self.layout.screen();
+        let (nx, rx) = split_scale(dx, screen.width, self.motion_remainder.0);
+        let (ny, ry) = split_scale(dy, screen.height, self.motion_remainder.1);
+        self.motion_remainder = (rx, ry);
+        (nx, ny)
     }
 
     fn stage_wheel(&mut self, delta: i16, horizontal: bool) -> super::wire::InputEvent {
@@ -470,6 +502,21 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
     }
 }
 
+/// 像素位移 → 归一化单位，返回（整数部分，留到下次的余数）。
+fn split_scale(delta: i32, span: i32, remainder: i32) -> (i32, i32) {
+    let span = (span - 1).max(1);
+    let total = i64::from(delta) * i64::from(POSITION_SCALE) + i64::from(remainder);
+    let quotient = total / i64::from(span);
+    let rest = total % i64::from(span);
+    (quotient as i32, rest as i32)
+}
+
+/// 归一化坐标 → 本机像素。
+fn scale_to_pixels(value: i32, span: i32) -> i32 {
+    let span = i64::from((span - 1).max(1));
+    ((i64::from(value) * span) / i64::from(POSITION_SCALE)) as i32
+}
+
 /// 修饰键与普通键在线上用不同的 kind，便于接收端区分处理。
 fn kind_for(hid: u16) -> EventKind {
     if (usage::LEFT_CONTROL..=usage::RIGHT_GUI).contains(&hid) {
@@ -507,10 +554,12 @@ mod tests {
     struct RecordingInject {
         keys: Arc<Mutex<Vec<(u16, bool)>>>,
         warps: Arc<Mutex<Vec<(i32, i32)>>>,
+        landings: Arc<Mutex<Vec<(i32, i32)>>>,
     }
 
     impl Inject for RecordingInject {
-        fn mouse_move(&mut self, _dx: i32, _dy: i32) -> Result<()> {
+        fn mouse_to(&mut self, x: i32, y: i32, _dx: i32, _dy: i32) -> Result<()> {
+            self.landings.lock().unwrap().push((x, y));
             Ok(())
         }
         fn button(&mut self, _button: u16, _down: bool) -> Result<()> {
@@ -545,6 +594,7 @@ mod tests {
         packets: Arc<Mutex<Vec<Vec<u8>>>>,
         injected_keys: Arc<Mutex<Vec<(u16, bool)>>>,
         warps: Arc<Mutex<Vec<(i32, i32)>>>,
+        landings: Arc<Mutex<Vec<(i32, i32)>>>,
         suppress_states: Arc<Mutex<Vec<bool>>>,
         peer: Uuid,
         /// 模拟一个持续存在的对端。每次新建会让 seq 从头开始，
@@ -569,6 +619,7 @@ mod tests {
         let packets = Arc::new(Mutex::new(Vec::new()));
         let injected_keys = Arc::new(Mutex::new(Vec::new()));
         let warps = Arc::new(Mutex::new(Vec::new()));
+        let landings = Arc::new(Mutex::new(Vec::new()));
         let suppress_states = Arc::new(Mutex::new(Vec::new()));
         let session = Session::new(
             layout,
@@ -577,6 +628,7 @@ mod tests {
             Injector::new(RecordingInject {
                 keys: Arc::clone(&injected_keys),
                 warps: Arc::clone(&warps),
+                landings: Arc::clone(&landings),
             }),
             RecordingTransport {
                 packets: Arc::clone(&packets),
@@ -590,6 +642,7 @@ mod tests {
             packets,
             injected_keys,
             warps,
+            landings,
             suppress_states,
             peer,
             peer_link: Sender::new(999, KEY),
@@ -609,6 +662,40 @@ mod tests {
     ///
     /// 跨屏切换以此为前提：对端不可达时边缘不再交出焦点，因此凡是要测切换的
     /// 用例都得先走这一步。
+    /// 对端把焦点交给本机，光标从 `edge` 的 `fraction` 处进入。
+    ///
+    /// 绝对定位下这一步不能省：被控端的光标位置由控制端独家决定，不先交接的话
+    /// 两端对「光标在哪」的认知没有共同起点。
+    fn peer_takes_over(harness: &mut Harness, edge: Edge, fraction: f32) {
+        let code = (fraction.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
+        let handoff =
+            harness
+                .peer_link
+                .stage(EventKind::Focus, code, edge.index() << state::EDGE_SHIFT);
+        let bytes = harness.peer_link.build(&[handoff], 0).unwrap().to_vec();
+        harness.session.on_packet(&bytes, 0).unwrap();
+        // 控制端的位置模型也要落在同一个入口点上。
+        let screen = harness.session.layout.screen();
+        let cursor = harness.session.layout.cursor();
+        harness.peer_link.set_position(
+            i32::try_from(i64::from(cursor.x) * 65_535 / i64::from((screen.width - 1).max(1)))
+                .unwrap_or(0),
+            i32::try_from(i64::from(cursor.y) * 65_535 / i64::from((screen.height - 1).max(1)))
+                .unwrap_or(0),
+        );
+    }
+
+    /// 对端把光标往右推 `steps` 次，每次约 20 px。
+    fn peer_pushes_right(harness: &mut Harness, steps: usize) {
+        let screen = harness.session.layout.screen();
+        let step = 20 * 65_535 / (screen.width - 1).max(1);
+        for _ in 0..steps {
+            harness.peer_link.move_by(step, 0);
+            let bytes = harness.peer_link.build(&[], 0).unwrap().to_vec();
+            harness.session.on_packet(&bytes, 0).unwrap();
+        }
+    }
+
     fn announce_peer(harness: &mut Harness, now: u64) {
         let bytes = harness
             .peer_link
@@ -968,15 +1055,9 @@ mod tests {
     fn being_controlled_hands_focus_back_at_the_edge() {
         // 这条路径之前完全不存在：跨屏过去之后只能靠热键回来。
         let mut harness = harness();
-        harness.session.layout.place(Cursor { x: 1900, y: 500 });
-
-        let mut peer_sender = Sender::new(52, KEY);
-        // 对端持续把光标往右推，直到越过本机右边缘。
-        for _ in 0..6 {
-            peer_sender.accumulate_motion(20, 0);
-            let bytes = peer_sender.build(&[], 0).unwrap().to_vec();
-            harness.session.on_packet(&bytes, 0).unwrap();
-        }
+        // 对端先交接焦点（光标从本机左边进入），再持续往右推直到越过右边缘。
+        peer_takes_over(&mut harness, Edge::Left, 0.5);
+        peer_pushes_right(&mut harness, 120);
 
         let packets = harness.packets.lock().unwrap();
         let handoff = packets
@@ -1004,17 +1085,13 @@ mod tests {
         let mut harness = harness();
         harness.session.layout.place(Cursor { x: 1900, y: 500 });
 
-        let mut peer_sender = Sender::new(53, KEY);
-        let pressed = peer_sender.stage(EventKind::Key, 0x04, state::DOWN);
-        let bytes = peer_sender.build(&[pressed], 0).unwrap().to_vec();
+        peer_takes_over(&mut harness, Edge::Left, 0.5);
+        let pressed = harness.peer_link.stage(EventKind::Key, 0x04, state::DOWN);
+        let bytes = harness.peer_link.build(&[pressed], 0).unwrap().to_vec();
         harness.session.on_packet(&bytes, 0).unwrap();
         harness.injected_keys.lock().unwrap().clear();
 
-        for _ in 0..6 {
-            peer_sender.accumulate_motion(20, 0);
-            let bytes = peer_sender.build(&[], 0).unwrap().to_vec();
-            harness.session.on_packet(&bytes, 0).unwrap();
-        }
+        peer_pushes_right(&mut harness, 120);
 
         assert_eq!(
             *harness.injected_keys.lock().unwrap(),
@@ -1027,20 +1104,14 @@ mod tests {
     fn in_flight_packets_after_a_handback_are_ignored() {
         // 交还焦点后链路上还有在途的包；继续注入会让两台机器的光标互相打架。
         let mut harness = harness();
-        harness.session.layout.place(Cursor { x: 1900, y: 500 });
-
-        let mut peer_sender = Sender::new(55, KEY);
-        for _ in 0..6 {
-            peer_sender.accumulate_motion(20, 0);
-            let bytes = peer_sender.build(&[], 0).unwrap().to_vec();
-            harness.session.on_packet(&bytes, 0).unwrap();
-        }
+        peer_takes_over(&mut harness, Edge::Left, 0.5);
+        peer_pushes_right(&mut harness, 120);
         assert!(!harness.session.is_controlled());
         harness.injected_keys.lock().unwrap().clear();
 
         // 在途的按键包必须被丢弃。
-        let stray = peer_sender.stage(EventKind::Key, 0x04, state::DOWN);
-        let bytes = peer_sender.build(&[stray], 0).unwrap().to_vec();
+        let stray = harness.peer_link.stage(EventKind::Key, 0x04, state::DOWN);
+        let bytes = harness.peer_link.build(&[stray], 0).unwrap().to_vec();
         harness.session.on_packet(&bytes, 0).unwrap();
         assert!(
             harness.injected_keys.lock().unwrap().is_empty(),
@@ -1049,11 +1120,13 @@ mod tests {
 
         // 直到对端再次交接焦点，才恢复接受输入。
         let handoff =
-            peer_sender.stage(EventKind::Focus, 0, Edge::Left.index() << state::EDGE_SHIFT);
-        let bytes = peer_sender.build(&[handoff], 0).unwrap().to_vec();
+            harness
+                .peer_link
+                .stage(EventKind::Focus, 0, Edge::Left.index() << state::EDGE_SHIFT);
+        let bytes = harness.peer_link.build(&[handoff], 0).unwrap().to_vec();
         harness.session.on_packet(&bytes, 0).unwrap();
-        let resumed = peer_sender.stage(EventKind::Key, 0x05, state::DOWN);
-        let bytes = peer_sender.build(&[resumed], 0).unwrap().to_vec();
+        let resumed = harness.peer_link.stage(EventKind::Key, 0x05, state::DOWN);
+        let bytes = harness.peer_link.build(&[resumed], 0).unwrap().to_vec();
         harness.session.on_packet(&bytes, 0).unwrap();
         assert_eq!(*harness.injected_keys.lock().unwrap(), vec![(0x05, true)]);
     }

@@ -122,6 +122,10 @@ impl Layout {
         self.cursor
     }
 
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
     /// 把光标放到指定位置并清空迟滞状态。焦点回到本机时调用。
     pub fn place(&mut self, cursor: Cursor) {
         self.cursor = Cursor {

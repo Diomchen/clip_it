@@ -76,9 +76,9 @@ impl MacInject {
 }
 
 impl Inject for MacInject {
-    fn mouse_move(&mut self, dx: i32, dy: i32) -> Result<()> {
-        self.x = (self.x + f64::from(dx)).clamp(0.0, self.width - 1.0);
-        self.y = (self.y + f64::from(dy)).clamp(0.0, self.height - 1.0);
+    fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+        self.x = f64::from(x).clamp(0.0, self.width - 1.0);
+        self.y = f64::from(y).clamp(0.0, self.height - 1.0);
 
         // 按住按钮时必须发 Dragged，否则拖拽会在跨屏后中断。
         let (event_type, button) = match self.pressed {

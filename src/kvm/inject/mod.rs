@@ -21,8 +21,12 @@ mod windows;
 
 /// 平台注入后端。每个方法都对应一次系统调用级别的注入。
 pub trait Inject: Send {
-    /// 相对位移。
-    fn mouse_move(&mut self, dx: i32, dy: i32) -> Result<()>;
+    /// 把光标放到绝对像素位置。`dx`/`dy` 是相对上一次的像素位移，供读原始位移
+    /// 的应用使用；平台若无法同时表达绝对位置与位移，以绝对位置为准。
+    ///
+    /// 用绝对位置而非相对注入，是因为目标系统会在相对位移上叠加自己的指针加速
+    /// 曲线，源机与目标机对光标在哪的认知会越走越远（`docs/kvm-design.md` §16.2）。
+    fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()>;
     /// 鼠标按钮。1 = 左，2 = 右，3 = 中，4/5 = 侧键。
     fn button(&mut self, button: u16, down: bool) -> Result<()>;
     /// 滚轮，120 为一格。
@@ -35,8 +39,8 @@ pub trait Inject: Send {
 
 /// 让装箱后的后端也能直接用作 [`Injector`] 的后端。
 impl Inject for Box<dyn Inject> {
-    fn mouse_move(&mut self, dx: i32, dy: i32) -> Result<()> {
-        (**self).mouse_move(dx, dy)
+    fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+        (**self).mouse_to(x, y, dx, dy)
     }
 
     fn button(&mut self, button: u16, down: bool) -> Result<()> {
@@ -88,7 +92,8 @@ impl<B: Inject> Injector<B> {
 
     pub fn apply(&mut self, action: Action) -> Result<()> {
         match action {
-            Action::MouseMove { dx, dy } => self.backend.mouse_move(dx, dy),
+            // 绝对落位由会话换算成本机像素后直接调 `mouse_to`，不走这里。
+            Action::MouseTo { .. } => Ok(()),
             Action::Input(event) => match event.kind {
                 EventKind::Button => self.button(event.code, event.is_down()),
                 EventKind::Wheel => self
@@ -106,6 +111,11 @@ impl<B: Inject> Injector<B> {
     /// 把光标放到绝对位置。
     pub fn warp(&mut self, x: i32, y: i32) -> Result<()> {
         self.backend.warp(x, y)
+    }
+
+    /// 绝对落位，带上供原始位移消费者使用的增量。
+    pub fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+        self.backend.mouse_to(x, y, dx, dy)
     }
 
     fn key(&mut self, hid: u16, down: bool) -> Result<()> {
@@ -186,7 +196,7 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq)]
     enum Call {
-        Move(i32, i32),
+        MoveTo(i32, i32, i32, i32),
         Button(u16, bool),
         Wheel(i16, bool),
         Key(u16, bool),
@@ -200,8 +210,8 @@ mod tests {
     }
 
     impl Inject for MockBackend {
-        fn mouse_move(&mut self, dx: i32, dy: i32) -> Result<()> {
-            self.calls.push(Call::Move(dx, dy));
+        fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+            self.calls.push(Call::MoveTo(x, y, dx, dy));
             Ok(())
         }
 
@@ -241,7 +251,7 @@ mod tests {
     #[test]
     fn actions_dispatch_to_the_backend() {
         let mut injector = Injector::new(MockBackend::default());
-        injector.apply(Action::MouseMove { dx: 3, dy: -4 }).unwrap();
+        injector.mouse_to(100, 200, 3, -4).unwrap();
         injector
             .apply(Action::Input(key_event(0x04, true)))
             .unwrap();
@@ -260,7 +270,7 @@ mod tests {
         assert_eq!(
             injector.backend.calls,
             vec![
-                Call::Move(3, -4),
+                Call::MoveTo(100, 200, 3, -4),
                 Call::Key(0x04, true),
                 Call::Wheel(-120, false),
                 Call::Button(2, true),

@@ -19,12 +19,16 @@ use anyhow::{Context, Result};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
+        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        SendInput, VIRTUAL_KEY,
     },
-    WindowsAndMessaging::{ClipCursor, SetCursorPos, XBUTTON1, XBUTTON2},
+    WindowsAndMessaging::{
+        ClipCursor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SetCursorPos,
+        XBUTTON1, XBUTTON2,
+    },
 };
 
 use crate::kvm::{capture::INJECTED_TAG, inject::Inject, keymap};
@@ -70,9 +74,23 @@ impl WinInject {
 }
 
 impl Inject for WinInject {
-    fn mouse_move(&mut self, dx: i32, dy: i32) -> Result<()> {
-        // 相对模式：不带 MOUSEEVENTF_ABSOLUTE，delta 语义与源机一致。
-        self.mouse(MOUSEEVENTF_MOVE, 0, dx, dy)
+    fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+        // 绝对模式。相对注入会被系统叠加「指针速度」与「提高指针精确度」的加速
+        // 曲线，源机走 100 px、目标机可能走 150 px 且非线性，两端认知越走越远。
+        // 绝对位置由控制端独家决定，系统不会再改它。
+        //
+        // `MOUSEEVENTF_ABSOLUTE` 的坐标是 0..=65535 归一化量；带上 VIRTUALDESK
+        // 才是覆盖整个虚拟桌面，否则只按主显示器归一化，多屏时会落错屏。
+        let _ = (dx, dy);
+        let (width, height) = virtual_desktop_size();
+        let normalized_x = normalize(x, width);
+        let normalized_y = normalize(y, height);
+        self.mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            0,
+            normalized_x,
+            normalized_y,
+        )
     }
 
     fn button(&mut self, button: u16, down: bool) -> Result<()> {
@@ -141,6 +159,22 @@ impl Inject for WinInject {
         // SAFETY: 同上。
         unsafe { SetCursorPos(x, y) }.context("移动光标失败")
     }
+}
+
+/// 虚拟桌面尺寸。多屏时它覆盖所有显示器，绝对坐标必须按它归一化。
+fn virtual_desktop_size() -> (i32, i32) {
+    // SAFETY: 纯值参数的查询。
+    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    (width.max(1), height.max(1))
+}
+
+/// 像素坐标 → `MOUSEEVENTF_ABSOLUTE` 的 0..=65535 归一化量。
+fn normalize(value: i32, span: i32) -> i32 {
+    let span = span.max(1);
+    let clamped = value.clamp(0, span - 1);
+    // 先乘后除，避免整数除法先把精度磨掉。
+    ((i64::from(clamped) * 65_535) / i64::from(span - 1).max(1)) as i32
 }
 
 #[cfg(test)]
@@ -213,6 +247,23 @@ mod tests {
         assert_ne!(flags.0 & KEYEVENTF_SCANCODE.0, 0);
         assert_ne!(flags.0 & KEYEVENTF_EXTENDEDKEY.0, 0);
         assert_ne!(flags.0 & KEYEVENTF_KEYUP.0, 0);
+    }
+
+    #[test]
+    fn normalisation_covers_the_whole_span() {
+        // 两端必须精确落在 0 与 65535，否则光标永远够不到屏幕边缘，
+        // 而边缘正是跨屏切换的触发条件。
+        assert_eq!(normalize(0, 1920), 0);
+        assert_eq!(normalize(1919, 1920), 65_535);
+        assert_eq!(normalize(960, 1921), 32_767);
+    }
+
+    #[test]
+    fn normalisation_clamps_instead_of_overflowing() {
+        assert_eq!(normalize(-100, 1920), 0);
+        assert_eq!(normalize(99_999, 1920), 65_535);
+        // 退化尺寸不能触发除零。
+        assert_eq!(normalize(5, 1), 0);
     }
 
     #[test]

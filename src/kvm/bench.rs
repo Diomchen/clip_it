@@ -117,7 +117,7 @@ pub fn run(target: Option<SocketAddr>, packets: usize) -> Result<Report> {
     let mut lost = 0_usize;
 
     for _ in 0..packets {
-        sender.accumulate_motion(1, 0);
+        sender.move_by(1, 0);
         let bytes = sender
             .build(&[], 0)
             .map_err(|error: WireError| anyhow::anyhow!("组装基准包失败: {error}"))?;

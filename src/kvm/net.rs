@@ -17,7 +17,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use super::wire::{
     Action, Decoded, EventKind, Header, InputEvent, KEYFRAME_LEN, MAX_EVENTS, MAX_PACKET_LEN,
-    Receiver, WireError, decode, encode, flags,
+    POSITION_SCALE, Receiver, WireError, decode, encode, flags,
 };
 
 /// DSCP EF（Expedited Forwarding，46）左移 2 位得到 TOS 字节。Wi‑Fi 驱动据此把
@@ -26,6 +26,11 @@ const TOS_EXPEDITED_FORWARDING: u32 = 46 << 2;
 
 /// 收发缓冲。够吸收突发，又不至于制造额外排队。
 const SOCKET_BUFFER_BYTES: usize = 256 * 1024;
+
+/// 位置允许越过屏幕边界的余量，约相当于 1920 宽屏幕上的 120 px。
+///
+/// 够攒出跨屏所需的推进量，又不至于让位置无限增长。
+pub const EDGE_MARGIN: i32 = POSITION_SCALE / 16;
 
 /// 每个包捎带的历史事件数。2 意味着要连丢 3 个包才可能漏事件。
 pub const REDUNDANCY: usize = 2;
@@ -151,8 +156,9 @@ pub struct Sender {
     session_id: u16,
     seq: u32,
     serial: u32,
-    cum_x: i32,
-    cum_y: i32,
+    /// 光标在**对端屏幕**上的归一化位置。控制端独家维护，接收端照单落位。
+    pos_x: i32,
+    pos_y: i32,
     history: [InputEvent; REDUNDANCY],
     history_len: usize,
     keys: [u8; KEYFRAME_LEN],
@@ -171,8 +177,8 @@ impl Sender {
             session_id,
             seq: 0,
             serial: 0,
-            cum_x: 0,
-            cum_y: 0,
+            pos_x: 0,
+            pos_y: 0,
             history: [InputEvent {
                 kind: EventKind::Key,
                 code: 0,
@@ -192,10 +198,24 @@ impl Sender {
         self.session_id
     }
 
-    /// 累加一次鼠标位移。位移不占事件槽，只更新累计量。
-    pub fn accumulate_motion(&mut self, dx: i32, dy: i32) {
-        self.cum_x = self.cum_x.wrapping_add(dx);
-        self.cum_y = self.cum_y.wrapping_add(dy);
+    /// 把远端光标位置直接设为某处。跨屏交接时用，起点就是入口落点。
+    pub fn set_position(&mut self, x: i32, y: i32) {
+        self.pos_x = x.clamp(0, POSITION_SCALE);
+        self.pos_y = y.clamp(0, POSITION_SCALE);
+    }
+
+    pub fn position(&self) -> (i32, i32) {
+        (self.pos_x, self.pos_y)
+    }
+
+    /// 移动远端光标。位移不占事件槽，只更新位置。
+    ///
+    /// 允许越过屏幕边界 [`EDGE_MARGIN`] 那么多，**不能钳死在边界上**：
+    /// 「顶到边缘之后继续朝外推」正是交还焦点所依赖的信号，钳死了这个信号就消失，
+    /// 用户再也回不来。接收端注入时会把它钳回屏幕内，所以光标不会真的跑出去。
+    pub fn move_by(&mut self, dx: i32, dy: i32) {
+        self.pos_x = (self.pos_x + dx).clamp(-EDGE_MARGIN, POSITION_SCALE + EDGE_MARGIN);
+        self.pos_y = (self.pos_y + dy).clamp(-EDGE_MARGIN, POSITION_SCALE + EDGE_MARGIN);
     }
 
     /// 分配序号并记入按键位图与冗余历史；返回可以放进包里的事件。
@@ -245,8 +265,8 @@ impl Sender {
             session_id: self.session_id,
             seq: self.seq,
             send_micros: self.epoch.elapsed().as_micros() as u32,
-            cum_x: self.cum_x,
-            cum_y: self.cum_y,
+            pos_x: self.pos_x,
+            pos_y: self.pos_y,
         };
 
         // 冗余槽位有限：新事件多时优先保证新事件进包。
@@ -344,7 +364,7 @@ mod tests {
         let mut sender = Sender::new(42, KEY);
         let mut session = Session::new(KEY);
 
-        sender.accumulate_motion(10, -4);
+        sender.move_by(10_000, 4_000);
         let event = sender.stage(EventKind::Key, 0x04, state::DOWN);
         let bytes = sender.build(&[event], 0).unwrap().to_vec();
 
@@ -353,16 +373,24 @@ mod tests {
             .ingest(&bytes, |action| actions.push(action))
             .unwrap();
         assert!(decoded.is_some());
-        // 首包只播种累计量，因此这里没有 MouseMove，只有事件本身。
+        // 首包只记录位置基准，因此这里没有落位动作，只有事件本身。
         assert_eq!(actions, vec![Action::Input(event)]);
 
-        sender.accumulate_motion(5, 5);
+        sender.move_by(5_000, 5_000);
         let bytes = sender.build(&[], 0).unwrap().to_vec();
         let mut actions = Vec::new();
         session
             .ingest(&bytes, |action| actions.push(action))
             .unwrap();
-        assert_eq!(actions, vec![Action::MouseMove { dx: 5, dy: 5 }]);
+        assert_eq!(
+            actions,
+            vec![Action::MouseTo {
+                x: 15_000,
+                y: 9_000,
+                dx: 5_000,
+                dy: 5_000
+            }]
+        );
     }
 
     #[test]
@@ -375,12 +403,12 @@ mod tests {
         session.ingest(&seed, |_| {}).unwrap();
 
         // 第 2 个包携带按下事件，但在链路上丢失。
-        sender.accumulate_motion(20, 0);
+        sender.move_by(20_000, 0);
         let press = sender.stage(EventKind::Key, 0x04, state::DOWN);
         let _lost = sender.build(&[press], 0).unwrap().to_vec();
 
         // 第 3 个包到达：冗余捎带补回丢失的按下，累计量补回全部位移。
-        sender.accumulate_motion(3, 0);
+        sender.move_by(3_000, 0);
         let release = sender.stage(EventKind::Key, 0x04, 0);
         let arrived = sender.build(&[release], 0).unwrap().to_vec();
 
@@ -392,7 +420,12 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                Action::MouseMove { dx: 23, dy: 0 },
+                Action::MouseTo {
+                    x: 23_000,
+                    y: 0,
+                    dx: 23_000,
+                    dy: 0
+                },
                 Action::Input(press),
                 Action::Input(release),
             ],
