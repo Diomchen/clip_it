@@ -36,6 +36,14 @@ pub const WATCHDOG_TIMEOUT_MICROS: u64 = 500_000;
 /// 用户除了记得夺回热键之外没有任何出路。
 pub const PEER_SILENCE_TIMEOUT_MICROS: u64 = 1_000_000;
 
+/// 对端多久没吭声就认为它不可达，此时不再把焦点交出去。
+///
+/// 空闲保活是 200 ms 一次，因此这个窗口足够容忍偶发丢包。
+pub const PEER_PRESENCE_TIMEOUT_MICROS: u64 = 1_000_000;
+
+/// 空闲保活间隔。两端无论焦点在哪都持续互发，用来回答一个问题：对端还在吗。
+pub const KEEPALIVE_INTERVAL_MICROS: u64 = 200_000;
+
 /// 双击同一个 Ctrl 的最大间隔，超过就不算热键。
 pub const HOTKEY_WINDOW_MICROS: u64 = 300_000;
 
@@ -78,6 +86,8 @@ pub struct Session<T: Transport, B: Inject, S: Suppressor> {
     last_peer_micros: Option<u64>,
     /// 本机接管对端的时刻，作为对端沉默计时的起点。
     took_over_micros: u64,
+    /// 上一次发出空闲保活的时刻；`None` 表示还没发过。
+    last_keepalive_micros: Option<u64>,
     /// 是否接受对端的输入。
     ///
     /// 把焦点交还之后必须置否：此时对端已经拿回控制权，而链路上还可能有在途的
@@ -109,6 +119,7 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             last_inbound_micros: None,
             last_peer_micros: None,
             took_over_micros: 0,
+            last_keepalive_micros: None,
             accepting_input: true,
             last_ctrl_release_micros: None,
         }
@@ -125,6 +136,17 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
     /// 当前是否正在被对端控制。
     pub fn is_controlled(&self) -> bool {
         self.accepting_input && self.last_inbound_micros.is_some()
+    }
+
+    /// 对端最近是否还在回应。
+    ///
+    /// 焦点交出去之前必须先问这一句。只看几何位置就切换的话，对端没运行时把
+    /// 光标推到边缘（够右侧滚动条、甩向屏幕角落这类日常动作）就会交出焦点，
+    /// 本机输入被抑制着发进虚空，只能靠夺回热键救回来——那条热键是容错兜底，
+    /// 不该出现在日常路径上。对端不可达时，边缘就该像普通屏幕边缘一样挡住光标。
+    pub fn peer_is_present(&self, now_micros: u64) -> bool {
+        self.last_peer_micros
+            .is_some_and(|last| now_micros.saturating_sub(last) < PEER_PRESENCE_TIMEOUT_MICROS)
     }
 
     /// 处理一个本机捕获到的事件。
@@ -147,12 +169,18 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             .incoming
             .ingest(bytes, |action| actions.push(action))
             .map_err(|error| anyhow::anyhow!("解析输入包失败: {error}"))?;
-        if accepted.is_none() {
+        let Some(packet) = accepted else {
             // 被抗重放窗口拒绝：重复或过旧的包，不算「对端还活着」的证据。
+            return Ok(());
+        };
+        // 任何通过校验的包都证明对端还在。
+        self.last_peer_micros = Some(now_micros);
+        if packet.header.has(super::wire::flags::HEARTBEAT) {
+            // 空闲保活只回答「对端在不在」，不代表本机正在被控制。混为一谈会让
+            // 一台没人操作的机器仅仅因为收到保活就自认被控，并开始回心跳。
             return Ok(());
         }
         self.last_inbound_micros = Some(now_micros);
-        self.last_peer_micros = Some(now_micros);
 
         for action in actions {
             // 焦点交接不是可注入的输入，必须在到达注入器之前拦下来。
@@ -243,6 +271,15 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
             // 被控端回一个心跳。控制端据此判断本机还活着；不回的话上面那条
             // 保护就永远看不到证据，会在正常使用中误把焦点收回去。
             self.emit(&[], net::heartbeat_flags())?;
+        } else if self
+            .last_keepalive_micros
+            .is_none_or(|last| now_micros.saturating_sub(last) >= KEEPALIVE_INTERVAL_MICROS)
+        {
+            // 空闲保活。它回答的是「对端在不在」——没有这个，程序对对端一无所知，
+            // 只能等把焦点交出去之后靠超时才发现对方根本没运行，而那一秒里用户
+            // 的输入是死的。顺带保持链路热、NAT/ARP 表新鲜（§7.2）。
+            self.last_keepalive_micros = Some(now_micros);
+            self.emit(&[], net::heartbeat_flags())?;
         }
         Ok(())
     }
@@ -269,6 +306,8 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         match self.layout.advance(i32::from(dx), i32::from(dy)) {
             Decision::Stay => Ok(()),
             Decision::Prewarm { .. } => self.emit(&[], super::wire::flags::PREWARM),
+            // 对端不可达时不交出焦点：光标停在边缘，跟普通屏幕边缘一样。
+            Decision::Switch { .. } if !self.peer_is_present(now_micros) => Ok(()),
             Decision::Switch { peer, edge, .. } => self.switch_to(peer, edge, now_micros),
         }
     }
@@ -550,7 +589,21 @@ mod tests {
     }
 
     /// 把光标推到右边缘并越过阈值。
+    /// 让会话认为对端在线。
+    ///
+    /// 跨屏切换以此为前提：对端不可达时边缘不再交出焦点，因此凡是要测切换的
+    /// 用例都得先走这一步。
+    fn announce_peer(harness: &mut Harness, now: u64) {
+        let mut peer = Sender::new(999, KEY);
+        let bytes = peer
+            .build(&[], crate::kvm::wire::flags::HEARTBEAT)
+            .unwrap()
+            .to_vec();
+        harness.session.on_packet(&bytes, now).unwrap();
+    }
+
     fn push_across(harness: &mut Harness) {
+        announce_peer(harness, 0);
         harness.session.layout.place(Cursor { x: 1919, y: 500 });
         for _ in 0..3 {
             harness
@@ -838,6 +891,7 @@ mod tests {
     #[test]
     fn crossing_tells_the_peer_where_the_cursor_enters() {
         let mut harness = harness();
+        announce_peer(&mut harness, 0);
         // 从右边缘中间偏上（y=270，即 1/4 高度）越界。
         harness.session.layout.place(Cursor { x: 1919, y: 270 });
         for _ in 0..3 {
@@ -1052,11 +1106,82 @@ mod tests {
 
     #[test]
     fn an_idle_local_session_stays_quiet() {
-        // 既不控制别人也没被控时不该发包，否则空闲链路上会有无谓流量。
+        // 空闲时靠保活回答「对端在不在」。没有它，程序对对端一无所知，只能等把
+        // 焦点交出去之后靠超时才发现对方没运行——而那段时间用户输入是死的。
         let mut harness = harness();
         harness.session.tick(1_000).unwrap();
-        harness.session.tick(500_000).unwrap();
-        assert!(harness.packets.lock().unwrap().is_empty());
+        assert_eq!(
+            harness.packets.lock().unwrap().len(),
+            1,
+            "会话建立后应当立刻发一次保活，尽快知道对端在不在"
+        );
+
+        harness.packets.lock().unwrap().clear();
+        harness
+            .session
+            .tick(1_000 + KEEPALIVE_INTERVAL_MICROS / 2)
+            .unwrap();
+        assert!(
+            harness.packets.lock().unwrap().is_empty(),
+            "保活要按间隔发，不能每次 tick 都发"
+        );
+
+        harness
+            .session
+            .tick(1_000 + KEEPALIVE_INTERVAL_MICROS)
+            .unwrap();
+        assert_eq!(harness.packets.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unreachable_peer_never_takes_the_focus() {
+        // 这是日常使用里最伤的一条：对端没运行时，把光标推到边缘（够右侧滚动条、
+        // 甩向屏幕角落）会交出焦点，本机输入被抑制着发进虚空，只能靠夺回热键
+        // 救回来。热键是容错兜底，不该出现在日常路径上。
+        let mut harness = harness();
+        harness.session.layout.place(Cursor { x: 1919, y: 500 });
+        for _ in 0..10 {
+            harness
+                .session
+                .on_capture(CaptureEvent::Motion { dx: 20, dy: 0 }, 0)
+                .unwrap();
+        }
+        assert_eq!(
+            harness.session.focus(),
+            Focus::Local,
+            "对端不可达时边缘就该像普通屏幕边缘一样挡住光标"
+        );
+        assert!(
+            harness.suppress_states.lock().unwrap().is_empty(),
+            "从未抑制过本机输入"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_went_away_stops_accepting_crossings() {
+        // 对端曾经在线但已经掉线：保活过期之后就不该再交出焦点。
+        let mut harness = harness();
+        announce_peer(&mut harness, 0);
+        harness.session.layout.place(Cursor { x: 1919, y: 500 });
+
+        let stale = PEER_PRESENCE_TIMEOUT_MICROS;
+        for _ in 0..5 {
+            harness
+                .session
+                .on_capture(CaptureEvent::Motion { dx: 20, dy: 0 }, stale)
+                .unwrap();
+        }
+        assert_eq!(harness.session.focus(), Focus::Local);
+    }
+
+    #[test]
+    fn a_keepalive_does_not_make_a_session_think_it_is_controlled() {
+        // 保活只回答「对端在不在」。把它当成输入的话，一台没人操作的机器会仅仅
+        // 因为收到保活就自认被控。
+        let mut harness = harness();
+        announce_peer(&mut harness, 0);
+        assert!(harness.session.peer_is_present(0));
+        assert!(!harness.session.is_controlled());
     }
 
     #[test]
@@ -1065,6 +1190,7 @@ mod tests {
         let mut harness = harness();
         harness.session.layout.place(Cursor { x: 1919, y: 500 });
         let late = PEER_SILENCE_TIMEOUT_MICROS * 5;
+        announce_peer(&mut harness, late);
         for _ in 0..3 {
             harness
                 .session
