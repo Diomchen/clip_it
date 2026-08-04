@@ -343,6 +343,30 @@ async fn main() -> Result<()> {
                         "失败（存在注入回环风险）"
                     }
                 );
+                println!(
+                    "  捕获外来按键：{}",
+                    if report.keyboard_captured {
+                        "通过"
+                    } else {
+                        "失败（检查「输入监控」授权；它与「辅助功能」是分开裁决的）"
+                    }
+                );
+                println!(
+                    "  注入按键生效：{}",
+                    if report.keyboard_injected {
+                        "通过"
+                    } else {
+                        "失败（对端将无法用键盘控制本机）"
+                    }
+                );
+                println!(
+                    "  过滤自注入按键：{}",
+                    if report.keyboard_filtered {
+                        "通过"
+                    } else {
+                        "失败（存在注入回环风险）"
+                    }
+                );
                 if !report.passed() {
                     anyhow::bail!("KVM 真机自检未通过");
                 }

@@ -33,16 +33,33 @@ const SETTLE: Duration = Duration::from_millis(250);
 const FILTER_ROUNDS: usize = 5;
 const ROUND_SETTLE: Duration = Duration::from_millis(100);
 
+/// 每轮用一个不同且不常见的位移量，好把「我们注入的那一个」从外部噪声里认出来。
+/// 都很小，即使真的漏到桌面上也不会把光标甩走。
+const PROBE_DELTAS: [i32; 5] = [-7, 9, -11, 13, -5];
+
 pub struct Report {
     pub captured_plain: bool,
     pub filtered_injected: bool,
+    pub keyboard_captured: bool,
+    pub keyboard_injected: bool,
+    pub keyboard_filtered: bool,
 }
 
 impl Report {
     pub fn passed(&self) -> bool {
-        self.captured_plain && self.filtered_injected
+        self.captured_plain
+            && self.filtered_injected
+            && self.keyboard_captured
+            && self.keyboard_injected
+            && self.keyboard_filtered
     }
 }
+
+/// 自检用的按键：F13。
+///
+/// 挑一颗**按下也不会有任何后果**的键——自检会真的把它按下再抬起，落在哪个
+/// 应用上都不该产生副作用。F13 在 macOS 与 Windows 上默认都没有绑定。
+const PROBE_KEY: u16 = 0x68;
 
 pub fn run() -> Result<Report> {
     let suppress = Arc::new(AtomicBool::new(false));
@@ -62,23 +79,29 @@ pub fn run() -> Result<Report> {
 
     // 第二步：经由注入后端发出的事件带标记，必须被过滤掉。
     //
-    // 不能用「注入一次、断言一个事件都不出现」：外部输入源（物理鼠标、Synergy
-    // 注入的移动）会在观察窗口内随机产生位移，单次采样必然误报。这里改为多轮
-    // 取最小——注入泄漏是**确定性**的（每轮必现），外部噪声是**随机**的（很难
-    // 连续命中每一轮），因此只要有一轮一个位移都没漏进来，就证明过滤是好的。
+    // 判据是「有没有收到**我们注入的那一个**位移」，而不是「有没有收到位移」。
+    // 后者在真机上必然误报：物理鼠标、Synergy 注入的移动都会在观察窗口里产生
+    // 位移，实测最好的一轮也能混进十几个。改用一个可辨识的位移量之后，外部噪声
+    // 要恰好产生同样的 (dx, dy) 才会误判，概率极低。
     let mut inject = inject_platform::new_inject()?;
     let mut leaked_min = usize::MAX;
-    for _round in 0..FILTER_ROUNDS {
-        inject.mouse_move(-1, 0)?;
+    for round in 0..FILTER_ROUNDS {
+        // 每轮换一个位移量，避免上一轮的残留事件被算进这一轮。
+        let probe = PROBE_DELTAS[round % PROBE_DELTAS.len()];
+        inject.mouse_move(probe, 0)?;
         thread::sleep(ROUND_SETTLE);
         let leaked = drain(&consumer)
             .iter()
-            .filter(|event| matches!(event, CaptureEvent::Motion { .. }))
+            .filter(|event| matches!(event, CaptureEvent::Motion { dx, dy } if *dx == probe as i16 && *dy == 0))
             .count();
         leaked_min = leaked_min.min(leaked);
         if leaked_min == 0 {
             break; // 已经拿到决定性证据，不必再跑后面的轮。
         }
+        // 把光标挪回去，避免多轮下来累积偏移。
+        inject.mouse_move(-probe, 0)?;
+        thread::sleep(ROUND_SETTLE);
+        drain(&consumer);
     }
     let filtered_injected = leaked_min == 0;
     if !filtered_injected {
@@ -88,11 +111,66 @@ pub fn run() -> Result<Report> {
         );
     }
 
+    let (keyboard_captured, keyboard_injected, keyboard_filtered) =
+        probe_keyboard(&consumer, &mut inject)?;
+
     capture.stop();
     Ok(Report {
         captured_plain,
         filtered_injected,
+        keyboard_captured,
+        keyboard_injected,
+        keyboard_filtered,
     })
+}
+
+/// 键盘一路的自检。
+///
+/// 鼠标通而键盘不通是真机上实际发生过的症状，而此前的自检只覆盖鼠标，完全盖不住。
+/// 三件事分开验，任何一件坏了都能单独指出来：
+///
+/// 1. **捕获收得到外来按键**：`CGEventTap` 能否创建由「辅助功能」裁决，键盘事件
+///    是否放行由「输入监控」**单独**裁决，所以「tap 建起来了、鼠标也通」完全可能
+///    与「一个键盘事件都收不到」并存。
+/// 2. **注入真的落到系统**：直接读系统按键状态，而不是看我们自己的捕获——
+///    自注入事件本来就会被回环过滤挡掉，用它判断会**空过**（注入根本没生效时
+///    同样看不到事件）。
+/// 3. **自注入按键被过滤**：漏了就会形成 A→B→A 的回环风暴。
+fn probe_keyboard(
+    consumer: &ring::Consumer,
+    inject: &mut Box<dyn Inject>,
+) -> Result<(bool, bool, bool)> {
+    // 1. 外来按键应当被捕获。多试几轮：偶发漏采一次就报失败的话，这个自检会把
+    //    排查方向带偏——一个会误报的诊断工具比没有更糟。
+    let mut keyboard_captured = false;
+    for _ in 0..FILTER_ROUNDS {
+        drain(consumer);
+        post_plain_key(PROBE_KEY, true)?;
+        post_plain_key(PROBE_KEY, false)?;
+        thread::sleep(SETTLE);
+        if drain(consumer)
+            .iter()
+            .any(|event| matches!(event, CaptureEvent::Key { hid, .. } if *hid == PROBE_KEY))
+        {
+            keyboard_captured = true;
+            break;
+        }
+    }
+
+    // 2 与 3：注入一次，同时验「真的按下了」和「没有漏进捕获队列」。
+    let before = key_is_down(PROBE_KEY);
+    inject.key(PROBE_KEY, true)?;
+    thread::sleep(SETTLE);
+    let keyboard_injected = !before && key_is_down(PROBE_KEY);
+    let keyboard_filtered = !drain(consumer)
+        .iter()
+        .any(|event| matches!(event, CaptureEvent::Key { hid, .. } if *hid == PROBE_KEY));
+
+    // 无论上面结果如何都必须抬起来，绝不能把一颗键留在按下状态。
+    inject.key(PROBE_KEY, false)?;
+    thread::sleep(ROUND_SETTLE);
+
+    Ok((keyboard_captured, keyboard_injected, keyboard_filtered))
 }
 
 fn drain(consumer: &ring::Consumer) -> Vec<CaptureEvent> {
@@ -162,6 +240,118 @@ fn key_label(hid: u16) -> &'static str {
         super::keymap::usage::RIGHT_GUI => "（右 Command）",
         _ => "",
     }
+}
+
+/// 直接向系统查询某颗键当前是否按下。
+///
+/// 用系统状态而不是我们自己的捕获来判断注入是否生效：自注入事件会被回环过滤
+/// 挡掉，拿它当证据的话，「注入根本没生效」和「过滤正常工作」看起来一模一样。
+#[cfg(target_os = "macos")]
+fn key_is_down(hid: u16) -> bool {
+    /// `kCGEventSourceStateHIDSystemState`：查询硬件层面的当前状态。
+    const HID_SYSTEM_STATE: i32 = 1;
+
+    // SAFETY: 纯值参数、纯查询，不涉及指针或所有权。
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    }
+
+    let Some(virtual_key) = super::keymap::mac_from_hid(hid) else {
+        return false;
+    };
+    unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, virtual_key) }
+}
+
+#[cfg(target_os = "windows")]
+fn key_is_down(hid: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+    };
+
+    let Some(scancode) = super::keymap::win_from_hid(hid) else {
+        return false;
+    };
+    // 扩展键要带上 E0 前缀，否则左右修饰键会被映射成同一个虚拟键。
+    let raw = if scancode.extended {
+        0xE000 | u32::from(scancode.code)
+    } else {
+        u32::from(scancode.code)
+    };
+    // SAFETY: 两个调用都是纯值参数的查询。
+    let virtual_key = unsafe { MapVirtualKeyW(raw, MAPVK_VSC_TO_VK_EX) };
+    if virtual_key == 0 {
+        return false;
+    }
+    // 最高位表示「当前处于按下状态」。
+    unsafe { GetAsyncKeyState(virtual_key as i32) as u16 & 0x8000 != 0 }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn key_is_down(hid: u16) -> bool {
+    let _ = hid;
+    false
+}
+
+/// 投递一个**不带**注入标记的按键，模拟真实键盘。
+#[cfg(target_os = "macos")]
+fn post_plain_key(hid: u16, down: bool) -> Result<()> {
+    use core_graphics::{
+        event::{CGEvent, CGEventTapLocation},
+        event_source::{CGEventSource, CGEventSourceStateID},
+    };
+
+    let virtual_key = super::keymap::mac_from_hid(hid)
+        .ok_or_else(|| anyhow::anyhow!("HID {hid:#04X} 无 macOS 对应键"))?;
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|()| anyhow::anyhow!("创建自检事件源失败"))?;
+    let event = CGEvent::new_keyboard_event(source, virtual_key, down)
+        .map_err(|()| anyhow::anyhow!("创建自检按键事件失败"))?;
+    // 关键：不设置 EVENT_SOURCE_USER_DATA，因此它对捕获侧而言是「外来」事件。
+    event.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn post_plain_key(hid: u16, down: bool) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        KEYEVENTF_SCANCODE, SendInput, VIRTUAL_KEY,
+    };
+
+    let scancode = super::keymap::win_from_hid(hid)
+        .ok_or_else(|| anyhow::anyhow!("HID {hid:#04X} 无 Windows 对应键"))?;
+    let mut flags = KEYEVENTF_SCANCODE;
+    if scancode.extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let inputs = [INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: u16::from(scancode.code),
+                dwFlags: flags,
+                time: 0,
+                // 关键：**不**带 INJECTED_TAG，因此它对捕获侧而言是「外来」事件。
+                dwExtraInfo: 0,
+            },
+        },
+    }];
+    // SAFETY: `inputs` 是本地数组，`cbsize` 如实给出单个 INPUT 的大小。
+    if unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } == 0 {
+        anyhow::bail!("投递自检按键失败");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn post_plain_key(hid: u16, down: bool) -> Result<()> {
+    let _ = (hid, down);
+    anyhow::bail!("当前平台尚未实现自检按键投递")
 }
 
 /// 投递一个**不带**注入标记的鼠标移动，模拟真实硬件事件。
