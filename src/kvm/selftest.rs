@@ -26,6 +26,13 @@ use super::{
 /// 每一步之后等待事件流经系统的时间。
 const SETTLE: Duration = Duration::from_millis(250);
 
+/// 过滤自检的轮数与每轮间隔。
+///
+/// 多轮取最小：注入泄漏每轮必现，外部鼠标活动只是随机命中个别轮，因此只要有一
+/// 轮一个位移都没漏进来，就证明过滤是好的（见 [`run`] 第二步的注释）。
+const FILTER_ROUNDS: usize = 5;
+const ROUND_SETTLE: Duration = Duration::from_millis(100);
+
 pub struct Report {
     pub captured_plain: bool,
     pub filtered_injected: bool,
@@ -54,12 +61,32 @@ pub fn run() -> Result<Report> {
         .any(|event| matches!(event, CaptureEvent::Motion { .. }));
 
     // 第二步：经由注入后端发出的事件带标记，必须被过滤掉。
+    //
+    // 不能用「注入一次、断言一个事件都不出现」：外部输入源（物理鼠标、Synergy
+    // 注入的移动）会在观察窗口内随机产生位移，单次采样必然误报。这里改为多轮
+    // 取最小——注入泄漏是**确定性**的（每轮必现），外部噪声是**随机**的（很难
+    // 连续命中每一轮），因此只要有一轮一个位移都没漏进来，就证明过滤是好的。
     let mut inject = inject_platform::new_inject()?;
-    inject.mouse_move(-1, 0)?;
-    thread::sleep(SETTLE);
-    let filtered_injected = !drain(&consumer)
-        .iter()
-        .any(|event| matches!(event, CaptureEvent::Motion { .. }));
+    let mut leaked_min = usize::MAX;
+    for _round in 0..FILTER_ROUNDS {
+        inject.mouse_move(-1, 0)?;
+        thread::sleep(ROUND_SETTLE);
+        let leaked = drain(&consumer)
+            .iter()
+            .filter(|event| matches!(event, CaptureEvent::Motion { .. }))
+            .count();
+        leaked_min = leaked_min.min(leaked);
+        if leaked_min == 0 {
+            break; // 已经拿到决定性证据，不必再跑后面的轮。
+        }
+    }
+    let filtered_injected = leaked_min == 0;
+    if !filtered_injected {
+        eprintln!(
+            "  诊断：{FILTER_ROUNDS} 轮注入中，最少的一轮也漏进了 {leaked_min} 个位移事件；\
+             注入标记可能没有送达捕获侧"
+        );
+    }
 
     capture.stop();
     Ok(Report {

@@ -5,7 +5,9 @@
 ClipIt is a small, fast Rust LAN file-transfer tool designed around the native
 file-manager context menu on Windows and macOS. It must coexist with Synergy 3
 and LocalSend by using its own process names, configuration, discovery marker,
-and ports.
+and ports. That coexistence is at the process/port level; on macOS the KVM input
+capture must not run while Synergy's capture does (see the maintenance note
+below).
 
 ## Current Stage
 
@@ -78,6 +80,13 @@ no foreign assembler is needed; it changes nothing about this crate's code.
   reappears in Raw Input's `ulExtraInformation`. The system's `LLMHF_INJECTED`
   flag covers only the hook path — Raw Input does not participate in the hook
   chain and never sees it.
+- On macOS, an `CGEventTap` in drop mode prevents events from reaching any tap
+  further down the same HID chain, so ClipIt KVM's capture must not run while
+  Synergy 3 (or any other `CGEventTap`-based input tool) is capturing. Running
+  both surfaces as a frozen machine with cursor movement but dead clicks.
+  Windows is unaffected: Raw Input is broadcast to every registrant and
+  low-level hooks pass through `CallNextHookEx`. Consider refusing to start the
+  macOS KVM capture when Synergy is running.
 - Never commit certificates, pairing secrets, or machine-specific paths.
 
 ## Security and Performance Positioning
