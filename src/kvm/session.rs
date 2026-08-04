@@ -23,7 +23,7 @@ use super::{
     keymap::usage,
     layout::{Cursor, Decision, Edge, Layout},
     net::{self, Sender},
-    wire::{Action, EventKind, KEYFRAME_LEN, state},
+    wire::{Action, EventKind, KEYFRAME_LEN, MAX_EVENTS, state},
 };
 
 /// 被控端多久收不到包就自行放开一切。
@@ -314,12 +314,6 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
 
     /// 切换到对端。这是整个状态机里最容易出错的一步。
     fn switch_to(&mut self, peer: Uuid, edge: Edge, now_micros: u64) -> Result<()> {
-        self.focus = Focus::Remote(peer);
-        self.suppressor.set_suppress(true);
-        // 对端沉默计时从接管这一刻起算。
-        self.took_over_micros = now_micros;
-        self.last_peer_micros = None;
-
         // 1. 把本机物理按下的键在本机放开，否则抬起事件会被抑制吞掉，
         //    本机的操作系统会永远认为它们还按着。
         let held = self.local_held;
@@ -335,6 +329,10 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
                 })?;
             }
         }
+        // 这些抬起是我们自己注入的，带回环标记、会被捕获侧过滤掉，`track_local`
+        // 永远看不到它们。不在这里清空的话，按住过的键会永久留在模型里，一次次
+        // 累积，最终撑爆单包的事件上限。
+        self.local_held = [0; KEYFRAME_LEN];
 
         // 2. 告诉对端光标从它的哪条边、哪个位置进入。用比例而非像素，
         //    两端分辨率不同也能落在视觉上对应的位置。
@@ -347,16 +345,30 @@ impl<T: Transport, B: Inject, S: Suppressor> Session<T, B, S> {
         )];
 
         // 3. 把持键状态带到对端：同一个 Shift 在对端要保持按下。
+        //    单包装不下时优先保证焦点交接送达——那是切换本身，漏了会让两端状态
+        //    分叉；漏掉的按键由 100 ms 一次的关键帧补齐（§7.3）。
         for (index, byte) in held.iter().enumerate() {
             let mut bits = *byte;
             while bits != 0 {
                 let bit = bits.trailing_zeros();
                 bits &= !(1 << bit);
+                if events.len() >= MAX_EVENTS {
+                    break;
+                }
                 let hid = (index * 8 + bit as usize) as u16;
                 events.push(self.sender.stage(kind_for(hid), hid, state::DOWN));
             }
         }
-        self.emit(&events, super::wire::flags::KEYFRAME)
+        // 4. 交接包发出去之后才真正切换状态。反过来的话，组包或发送一旦失败，
+        //    本机输入已经被抑制、对端却什么都没收到，用户会被压住直到看门狗
+        //    在一秒后把他捞回来——每次跨屏都来一次，就是「卡住」的手感。
+        self.emit(&events, super::wire::flags::KEYFRAME)?;
+        self.focus = Focus::Remote(peer);
+        self.suppressor.set_suppress(true);
+        // 对端沉默计时从接管这一刻起算。
+        self.took_over_micros = now_micros;
+        self.last_peer_micros = None;
+        Ok(())
     }
 
     fn forward(&mut self, event: CaptureEvent) -> Result<()> {
@@ -535,6 +547,9 @@ mod tests {
         warps: Arc<Mutex<Vec<(i32, i32)>>>,
         suppress_states: Arc<Mutex<Vec<bool>>>,
         peer: Uuid,
+        /// 模拟一个持续存在的对端。每次新建会让 seq 从头开始，
+        /// 那样的包会被抗重放窗口正确拒绝。
+        peer_link: Sender,
     }
 
     fn harness() -> Harness {
@@ -577,6 +592,7 @@ mod tests {
             warps,
             suppress_states,
             peer,
+            peer_link: Sender::new(999, KEY),
         }
     }
 
@@ -594,8 +610,8 @@ mod tests {
     /// 跨屏切换以此为前提：对端不可达时边缘不再交出焦点，因此凡是要测切换的
     /// 用例都得先走这一步。
     fn announce_peer(harness: &mut Harness, now: u64) {
-        let mut peer = Sender::new(999, KEY);
-        let bytes = peer
+        let bytes = harness
+            .peer_link
             .build(&[], crate::kvm::wire::flags::HEARTBEAT)
             .unwrap()
             .to_vec();
@@ -1204,6 +1220,67 @@ mod tests {
             harness.session.focus(),
             Focus::Remote(harness.peer),
             "刚接管就被判沉默超时说明计时起点用错了"
+        );
+    }
+
+    #[test]
+    fn crossing_with_many_keys_held_still_builds_a_packet() {
+        // 单包最多装 16 个事件。切换包 = 1 个焦点交接 + 每个按住的键一个，
+        // 因此按住的键一多就会组装失败——而 `switch_to` 在发包之前就已经把焦点
+        // 切走、抑制打开了，于是本机输入被压着、对端什么都没收到，只能等 1 秒后
+        // 看门狗把用户捞回来。每次跨屏都来一次，就是「卡住」的手感。
+        let mut harness = harness();
+        for code in 0x04_u16..0x20 {
+            harness
+                .session
+                .on_capture(key_event(code, true), 0)
+                .unwrap();
+        }
+        push_across(&mut harness);
+
+        assert_eq!(
+            harness.session.focus(),
+            Focus::Remote(harness.peer),
+            "切换必须真的完成"
+        );
+        let packets = harness.packets.lock().unwrap();
+        let last = packets.last().expect("切换必须发出包");
+        assert!(decode(last, &KEY).is_ok());
+    }
+
+    #[test]
+    fn keys_released_on_crossing_are_forgotten() {
+        // 跨屏时本机的抬起是我们自己注入的，带回环标记，捕获侧会过滤掉，
+        // 因此 `track_local` 永远看不到它。不主动清空的话这些键会永久留在模型里，
+        // 一次次累积，最终撑爆单包上限。
+        let mut harness = harness();
+        harness
+            .session
+            .on_capture(key_event(0xE1, true), 0)
+            .unwrap();
+        push_across(&mut harness);
+        harness.session.return_to_local().unwrap();
+
+        harness.packets.lock().unwrap().clear();
+        announce_peer(&mut harness, 0);
+        harness.session.layout.place(Cursor { x: 1919, y: 500 });
+        for _ in 0..3 {
+            harness
+                .session
+                .on_capture(CaptureEvent::Motion { dx: 10, dy: 0 }, 0)
+                .unwrap();
+        }
+
+        let packets = harness.packets.lock().unwrap();
+        let decoded = decode(packets.last().unwrap(), &KEY).unwrap();
+        // 只看新事件：冗余捎带会重发最近的事件，那是自愈机制的正常行为，
+        // 接收端按序号去重。
+        let fresh = &decoded.events()[usize::from(decoded.redundant_count)..];
+        assert!(
+            !fresh
+                .iter()
+                .any(|event| event.code == 0xE1 && event.kind != EventKind::Focus),
+            "上次跨屏已经放开的键不该在下次跨屏时又被当成按着"
         );
     }
 

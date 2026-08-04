@@ -226,8 +226,12 @@ impl Sender {
     /// 关心自愈策略。
     pub fn build(&mut self, events: &[InputEvent], extra_flags: u8) -> Result<&[u8], WireError> {
         let now = Instant::now();
-        let force_keyframe =
-            self.keyframe_due || now.duration_since(self.last_keyframe) >= KEYFRAME_INTERVAL;
+        // 调用方通过 `extra_flags` 要关键帧时也必须附上位图。只看自己的定时器的话，
+        // 标志位置了、位图没带，`encode` 会以 `BadLength` 失败——跨屏切换正是这样
+        // 请求关键帧的，于是「距上次关键帧不足 100 ms」的那一半切换全部发不出去。
+        let force_keyframe = self.keyframe_due
+            || extra_flags & flags::KEYFRAME != 0
+            || now.duration_since(self.last_keyframe) >= KEYFRAME_INTERVAL;
         let mut packet_flags = extra_flags;
         if force_keyframe {
             packet_flags |= flags::KEYFRAME;
@@ -408,6 +412,20 @@ mod tests {
         let second = sender.build(&[], 0).unwrap().to_vec();
         let decoded = decode(&second, &KEY).unwrap();
         assert!(!decoded.header.has(flags::KEYFRAME));
+    }
+
+    #[test]
+    fn a_caller_requested_keyframe_carries_its_bitmap() {
+        // 跨屏切换会主动要求关键帧。只看内部定时器的话，标志位置了、位图没带，
+        // 编码会直接失败，切换包根本发不出去。
+        let mut sender = Sender::new(3, KEY);
+        // 先消耗掉会话开始时那次必发的关键帧。
+        sender.build(&[], 0).unwrap();
+
+        let bytes = sender.build(&[], flags::KEYFRAME).unwrap().to_vec();
+        let decoded = decode(&bytes, &KEY).unwrap();
+        assert!(decoded.header.has(flags::KEYFRAME));
+        assert!(decoded.keyframe.is_some(), "带了关键帧标志就必须带上位图");
     }
 
     #[test]
