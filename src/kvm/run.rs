@@ -55,8 +55,12 @@ struct SocketTransport {
 
 impl Transport for SocketTransport {
     fn send(&mut self, bytes: &[u8]) -> Result<()> {
-        self.socket.send(bytes).context("发送输入包失败")?;
-        Ok(())
+        match self.socket.send(bytes) {
+            Ok(_) => Ok(()),
+            // 对端没在监听时属于预期情况，保活本来就是用来发现这件事的。
+            Err(error) if is_peer_unreachable(&error) => Ok(()),
+            Err(error) => Err(error).context("发送输入包失败"),
+        }
     }
 }
 
@@ -112,14 +116,20 @@ pub fn run(options: Options) -> Result<()> {
     let mut batch = [0_u64; 64];
     let mut last_activity = Instant::now();
     let mut last_tick = Instant::now();
+    let mut peer_reachable = false;
 
     loop {
         let idle = last_activity.elapsed() >= IDLE_AFTER;
-        socket.set_read_timeout(Some(if idle { IDLE_POLL } else { ACTIVE_POLL }))?;
+        let poll = if idle { IDLE_POLL } else { ACTIVE_POLL };
+        socket.set_read_timeout(Some(poll))?;
 
         // 1. 收包并注入。
         match socket.recv_from(&mut buffer) {
             Ok((length, _)) => {
+                if !peer_reachable {
+                    peer_reachable = true;
+                    println!("已连上对端 {}，跨屏切换可用", options.peer);
+                }
                 last_activity = Instant::now();
                 let now = epoch.elapsed().as_micros() as u64;
                 if let Err(error) = session.on_packet(&buffer[..length], now) {
@@ -128,6 +138,13 @@ pub fn run(options: Options) -> Result<()> {
                 }
             }
             Err(error) if is_timeout(&error) => {}
+            Err(error) if is_peer_unreachable(&error) => {
+                if peer_reachable {
+                    peer_reachable = false;
+                }
+                // 这种错误**立刻**返回而不阻塞，不补睡的话循环就成了忙等。
+                std::thread::sleep(poll);
+            }
             Err(error) => eprintln!("接收输入包失败: {error}"),
         }
 
@@ -160,6 +177,22 @@ fn is_timeout(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// 对端没在监听时套接字会报的错误。
+///
+/// UDP 本身无连接，但 `connect()` 之后系统会把收到的 ICMP「端口不可达」翻译成
+/// 套接字错误：BSD/macOS 是 `ECONNREFUSED`，Windows 是 `WSAECONNRESET`
+/// （那边还额外用 `SIO_UDP_CONNRESET` 关掉过一层，见 `net.rs`）。
+///
+/// 这**不是**故障：保活的用途正是发现对端在不在。当成错误处理的话，
+/// `recv` 会立刻返回而不是阻塞，运行循环就退化成一边刷屏一边空转的忙等——
+/// 对端没启动时实测约 30 条/秒。
+fn is_peer_unreachable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
     )
 }
 
@@ -224,5 +257,25 @@ mod tests {
         assert!(is_timeout(&would_block));
         assert!(is_timeout(&timed_out));
         assert!(!is_timeout(&other));
+    }
+
+    #[test]
+    fn an_absent_peer_is_not_treated_as_a_failure() {
+        // 对端没监听时 ICMP 端口不可达会变成套接字错误：BSD 报 ConnectionRefused，
+        // Windows 报 ConnectionReset。当成故障处理的话 recv 会立刻返回，
+        // 运行循环退化成一边刷屏一边空转的忙等。
+        for kind in [
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(is_peer_unreachable(&std::io::Error::from(kind)));
+        }
+    }
+
+    #[test]
+    fn real_failures_are_still_reported() {
+        let broken = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!is_peer_unreachable(&broken));
+        assert!(!is_timeout(&broken));
     }
 }
