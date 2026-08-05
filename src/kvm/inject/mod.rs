@@ -103,8 +103,8 @@ impl<B: Inject> Injector<B> {
 
     pub fn apply(&mut self, action: Action) -> Result<()> {
         match action {
-            // 绝对落位由会话换算成本机像素后直接调 `mouse_to`，不走这里。
-            Action::MouseTo { .. } => Ok(()),
+            // 位移由会话推进模型后直接调 `mouse_to` 绝对落位，不走这里。
+            Action::MouseMove { .. } => Ok(()),
             Action::Input(event) => match event.kind {
                 EventKind::Button => self.button(event.code, event.is_down()),
                 EventKind::Wheel => self

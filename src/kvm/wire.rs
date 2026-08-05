@@ -6,8 +6,11 @@
 //!
 //! 设计依据见 `docs/kvm-design.md` §7。核心取舍：**不重传**。
 //!
-//! - 鼠标位置由包头的**归一化绝对坐标** `pos_x/pos_y` 承载。绝对量天然幂等：
-//!   丢包只是让光标少走几帧，落点始终由最新一个包决定，不可能累积偏差。
+//! - 鼠标位移由包头的**会话累计量** `cum_x/cum_y` 承载，单位是发送端像素。
+//!   丢包只会把几次位移合并成一次，最终位置仍然精确，误差自动归零。
+//!   接收端拿到位移后用**绝对落位**注入（而不是相对注入），避免目标系统在上面
+//!   叠加自己的指针加速曲线——那才是漂移的来源。传像素而不是屏幕比例，
+//!   是为了让同一只鼠标在两台机器上走同样的距离（§16.2）。
 //! - 按键/按钮事件靠「冗余捎带 + 序号去重」补偿，连丢多个包才可能漏事件。
 //! - 关键帧携带完整的 256 bit 按键位图，接收端据此对齐状态，结构上杜绝卡键。
 
@@ -31,18 +34,6 @@ const _: () = assert!(MAX_PACKET_LEN <= 200);
 
 /// 抗重放与去重滑动窗口的宽度（位）。
 const WINDOW_BITS: u32 = 64;
-
-/// 收下的位置允许偏离量程多远。越界那一段承载「还在朝外推」的信号，
-/// 但必须有界，否则来自网络的极端值会让位移计算溢出。
-const POSITION_BOUND: i32 = POSITION_SCALE * 2;
-
-fn clamp_position(value: i32) -> i32 {
-    value.clamp(-POSITION_BOUND, POSITION_SCALE + POSITION_BOUND)
-}
-
-/// 归一化坐标的满量程。位置以 `0..=POSITION_SCALE` 表示屏幕的一整条边，
-/// 因此两端分辨率不同也能一一对应。
-pub const POSITION_SCALE: i32 = 65_535;
 
 pub mod flags {
     pub const KEYFRAME: u8 = 1 << 0;
@@ -125,7 +116,7 @@ pub mod state {
 
 /// 一个离散输入事件，定长 8 字节。
 ///
-/// 鼠标移动**不占用事件槽**——它由包头的 `pos_x/pos_y` 承载（见模块文档）。
+/// 鼠标移动**不占用事件槽**——它由包头的 `cum_x/cum_y` 承载（见模块文档）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputEvent {
     pub kind: EventKind,
@@ -213,14 +204,13 @@ pub struct Header {
     pub seq: u32,
     /// 发送端单调时钟的低 32 位（微秒），用于单向延迟估计。
     pub send_micros: u32,
-    /// 会话内累计鼠标位移，允许回绕。
-    /// 光标在**对端屏幕**上的归一化位置，`0..=`[`POSITION_SCALE`]。
+    /// 会话内累计鼠标位移，单位是**发送端像素**，允许回绕。
     ///
-    /// 传绝对位置而不是相对位移，是因为目标系统会在相对注入上叠加自己的指针
-    /// 加速曲线：源机走 100 px，目标机可能走 150 px 且非线性，两端对光标在哪的
-    /// 认知越走越远。绝对位置由控制端独家决定，接收端照单落位，构造上不可能漂。
-    pub pos_x: i32,
-    pub pos_y: i32,
+    /// 累计量而非单帧位移：丢包只会把几次移动合并成一次，最终位置不受影响。
+    /// 用像素而非屏幕比例：按比例换算会让移动量乘上两端分辨率之比，
+    /// 高分屏那边快得离谱、低分屏那边慢得拖沓（§16.2）。
+    pub cum_x: i32,
+    pub cum_y: i32,
 }
 
 impl Header {
@@ -283,8 +273,8 @@ pub fn encode(
     buffer[6..8].copy_from_slice(&header.session_id.to_le_bytes());
     buffer[8..12].copy_from_slice(&header.seq.to_le_bytes());
     buffer[12..16].copy_from_slice(&header.send_micros.to_le_bytes());
-    buffer[16..20].copy_from_slice(&header.pos_x.to_le_bytes());
-    buffer[20..24].copy_from_slice(&header.pos_y.to_le_bytes());
+    buffer[16..20].copy_from_slice(&header.cum_x.to_le_bytes());
+    buffer[20..24].copy_from_slice(&header.cum_y.to_le_bytes());
     buffer[24] = events.len() as u8;
     buffer[25] = redundant.len() as u8;
     buffer[26..28].copy_from_slice(&[0, 0]);
@@ -365,8 +355,8 @@ pub fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Decoded, WireError> {
             session_id: u16::from_le_bytes([bytes[6], bytes[7]]),
             seq: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
             send_micros: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            pos_x: i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            pos_y: i32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+            cum_x: i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            cum_y: i32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
         },
         redundant_count,
         event_count,
@@ -399,9 +389,11 @@ fn constant_time_eq(left: &[u8; MAC_LEN], right: &[u8]) -> bool {
 /// 接收端要执行的动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// 把光标放到归一化绝对位置。`dx`/`dy` 是相对上一次的归一化位移，
-    /// 供读原始位移的应用（游戏、3D 软件）使用。
-    MouseTo { x: i32, y: i32, dx: i32, dy: i32 },
+    /// 相对位移，已经把丢包期间的位移合并在内。
+    ///
+    /// 接收端据此算出新的绝对位置再落位，而不是把位移交给系统做相对注入——
+    /// 后者会被目标系统叠加指针加速曲线，那才是漂移的来源。
+    MouseMove { dx: i32, dy: i32 },
     /// 一个去重后的新事件。
     Input(InputEvent),
     /// 关键帧比对发现的状态偏差，用于纠正卡键/漏键。
@@ -547,39 +539,25 @@ impl Receiver {
     }
 
     /// 累计计数器差分：这是「不重传也不丢位移」的关键。
-    /// 绝对位置直接落位。
+    /// 累计计数器差分：这是「不重传也不丢位移」的核心。
     ///
-    /// 不需要「先播种再差分」那一套：绝对量本身就是幂等的，丢多少包都只是少走
-    /// 几帧，落点由最新一个包唯一决定。这也是它不会漂的根本原因。
+    /// 用回绕减法：累计量是 i32，长时间会话会跑满并回绕，直接相减会算出
+    /// 40 亿像素的跳变。
     fn apply_motion(&mut self, packet: &Decoded, sink: &mut impl FnMut(Action)) {
-        // 位置本身可能越过边界一小段：控制端靠「继续朝外推」来表达要交还焦点。
-        // 位移取未钳到屏幕内的差值以保留这个信号，落点才钳制。
-        //
-        // 但必须先收进一个有界区间：包来自网络，损坏或伪造的极端值会让下面的
-        // 减法溢出——debug 下 panic、release 下回绕，两种都不可接受。
-        let x = clamp_position(packet.header.pos_x);
-        let y = clamp_position(packet.header.pos_y);
         if !self.position_known {
-            // 会话的第一个包只记录基准，不动光标。跨屏进入时的落点由焦点交接
-            // 事件显式指定（§8.4），不该被一个恰好为 0 的初始位置带到角落去。
+            // 首包只记录基准。跨屏进入的落点由焦点交接事件显式指定（§8.4）。
             self.position_known = true;
-            self.pos_x = x;
-            self.pos_y = y;
+            self.pos_x = packet.header.cum_x;
+            self.pos_y = packet.header.cum_y;
             return;
         }
-        let dx = x.saturating_sub(self.pos_x);
-        let dy = y.saturating_sub(self.pos_y);
-        if dx == 0 && dy == 0 {
-            return;
+        let dx = packet.header.cum_x.wrapping_sub(self.pos_x);
+        let dy = packet.header.cum_y.wrapping_sub(self.pos_y);
+        self.pos_x = packet.header.cum_x;
+        self.pos_y = packet.header.cum_y;
+        if dx != 0 || dy != 0 {
+            sink(Action::MouseMove { dx, dy });
         }
-        self.pos_x = x;
-        self.pos_y = y;
-        sink(Action::MouseTo {
-            x: x.clamp(0, POSITION_SCALE),
-            y: y.clamp(0, POSITION_SCALE),
-            dx,
-            dy,
-        });
     }
 
     fn track_key(&mut self, event: &InputEvent) {
@@ -662,8 +640,8 @@ mod tests {
             session_id: 0xBEEF,
             seq: 12345,
             send_micros: 999_999,
-            pos_x: -4200,
-            pos_y: 77,
+            cum_x: -4200,
+            cum_y: 77,
         };
         let events = [key_event(0x04, true, 1), key_event(0x04, false, 2)];
         let bytes = build(header, &[], &events);
@@ -781,8 +759,8 @@ mod tests {
             Header {
                 session_id: 1,
                 seq: 1,
-                pos_x: 0,
-                pos_y: 0,
+                cum_x: 0,
+                cum_y: 0,
                 ..Header::default()
             },
             &[],
@@ -795,8 +773,8 @@ mod tests {
             Header {
                 session_id: 1,
                 seq: 4,
-                pos_x: 30_000,
-                pos_y: 12_000,
+                cum_x: 30,
+                cum_y: -12,
                 ..Header::default()
             },
             &[],
@@ -805,13 +783,8 @@ mod tests {
         let actions = collect(&mut receiver, &survivor);
         assert_eq!(
             actions,
-            vec![Action::MouseTo {
-                x: 30_000,
-                y: 12_000,
-                dx: 30_000,
-                dy: 12_000
-            }],
-            "丢包只是少走几帧，落点由最新一个包唯一决定"
+            vec![Action::MouseMove { dx: 30, dy: -12 }],
+            "丢包只是把几次位移合并成一次，最终位置不受影响"
         );
     }
 
@@ -1012,7 +985,7 @@ mod tests {
                 Header {
                     session_id: 8,
                     seq: 5,
-                    pos_x: 500,
+                    cum_x: 500,
                     ..Header::default()
                 },
                 &[],
@@ -1027,7 +1000,7 @@ mod tests {
                 Header {
                     session_id: 9,
                     seq: 1,
-                    pos_x: 0,
+                    cum_x: 0,
                     ..Header::default()
                 },
                 &[],
@@ -1072,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_positions_neither_panic_nor_escape_the_screen() {
+    fn cumulative_counter_survives_wraparound() {
         let mut receiver = Receiver::new();
         collect(
             &mut receiver,
@@ -1080,7 +1053,7 @@ mod tests {
                 Header {
                     session_id: 11,
                     seq: 1,
-                    pos_x: i32::MAX - 1,
+                    cum_x: i32::MAX - 1,
                     ..Header::default()
                 },
                 &[],
@@ -1093,18 +1066,17 @@ mod tests {
                 Header {
                     session_id: 11,
                     seq: 2,
-                    pos_x: i32::MIN + 1,
+                    cum_x: i32::MIN + 1,
                     ..Header::default()
                 },
                 &[],
                 &[],
             ),
         );
-        // 极端值来自网络，既不能让接收端 panic，也不能把光标甩出屏幕。
-        assert_eq!(actions.len(), 1);
-        let Action::MouseTo { x, y, .. } = actions[0] else {
-            panic!("应当是一次落位");
-        };
-        assert_eq!((x, y), (0, 0), "落点必须钳在量程内");
+        assert_eq!(
+            actions,
+            vec![Action::MouseMove { dx: 3, dy: 0 }],
+            "累计量回绕必须算出小位移，而不是 40 亿像素的跳变"
+        );
     }
 }
