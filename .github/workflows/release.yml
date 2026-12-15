@@ -20,7 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os:
+          - ubuntu-latest
+          - windows-latest
+          # Keep checks and packaging on the same pool; allow switching without retagging.
+          - &macos_runner ${{ vars.MACOS_USE_ARM64 == 'true' && 'macos-26' || 'macos-26-intel' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -90,7 +94,7 @@ jobs:
     name: macOS universal DMG
     if: github.event_name != 'pull_request'
     needs: checks
-    runs-on: macos-15
+    runs-on: *macos_runner
     env:
       MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
       MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -137,7 +141,7 @@ jobs:
             --team-id "$APPLE_TEAM_ID" \
             --wait
           xcrun stapler staple "$DMG_PATH"
-          shasum -a 256 "$DMG_PATH" > "$DMG_PATH.sha256"
+          (cd dist && shasum -a 256 "${DMG_PATH##*/}") > "$DMG_PATH.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: macos-universal

@@ -39,6 +39,7 @@ if ($env:WINDOWS_CERTIFICATE_PATH) {
 New-Item -ItemType Directory -Force -Path $PackageDir | Out-Null
 Copy-Item $ExePath (Join-Path $PackageDir "clip-it.exe") -Force
 Copy-Item (Join-Path $RootDir "README.md") (Join-Path $PackageDir "README.md") -Force
+Copy-Item (Join-Path $RootDir "docs") -Destination $PackageDir -Recurse -Force
 Copy-Item $ExePath (Join-Path $DistDir "clip-it-$Version-windows-x86_64.exe") -Force
 
 @"

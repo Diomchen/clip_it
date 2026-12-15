@@ -45,6 +45,7 @@ if [[ "${#BINARIES[@]}" -eq 1 ]]; then
     esac
 else
     lipo -create "${BINARIES[@]}" -output "$CONTENTS_DIR/MacOS/clip-it"
+    lipo "$CONTENTS_DIR/MacOS/clip-it" -verify_arch arm64 x86_64
     PACKAGE_ARCH="universal"
 fi
 chmod 755 "$CONTENTS_DIR/MacOS/clip-it"
@@ -79,7 +80,7 @@ codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 ZIP_PATH="$DIST_DIR/ClipIt-${VERSION}-macos-${PACKAGE_ARCH}.zip"
 rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
-shasum -a 256 "$ZIP_PATH" > "$ZIP_PATH.sha256"
+(cd "$DIST_DIR" && shasum -a 256 "${ZIP_PATH##*/}") > "$ZIP_PATH.sha256"
 
 ln -s /Applications "$WORK_DIR/dmg/Applications"
 cat > "$WORK_DIR/dmg/安装说明.txt" <<'EOF'
@@ -108,5 +109,5 @@ hdiutil create \
     -ov \
     "$DMG_PATH"
 
-shasum -a 256 "$DMG_PATH" > "$DMG_PATH.sha256"
+(cd "$DIST_DIR" && shasum -a 256 "${DMG_PATH##*/}") > "$DMG_PATH.sha256"
 echo "已生成 $DMG_PATH 和 $ZIP_PATH"

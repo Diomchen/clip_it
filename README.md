@@ -19,7 +19,7 @@
 
 ## 快速开始
 
-以上是 **ClipIt v0.7.0** 的界面预览。打开[版本下载页](https://github.com/Diomchen/clip_it/releases)，在已发布版本的 **Assets** 中选择安装包：
+打开[版本下载页](https://github.com/Diomchen/clip_it/releases)，在最新版本的 **Assets** 中选择安装包：
 
 - **Windows 11（x64）**：把 `.exe` 放到固定目录，双击运行。
 - **macOS（Apple Silicon 和 Intel）**：打开 `.dmg`，将 ClipIt 拖到「应用程序」并打开。

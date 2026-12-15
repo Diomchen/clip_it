@@ -75,6 +75,8 @@ MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin" ./scripts/package-macos
 | 推送 `main` 或手动运行 | 上述检查通过后构建 Windows x86_64 和 macOS 通用包，保存为 Actions artifacts |
 | 推送 `v*` 标签 | 额外核对 `Cargo.toml` 版本，构建安装包、生成并签名更新清单，创建 GitHub Release |
 
+macOS 检查和打包默认使用 `macos-26-intel`。如果该队列长时间拿不到构建机，可在仓库 **Settings → Secrets and variables → Actions → Variables** 中将 `MACOS_USE_ARM64` 设为 `true`，重新运行整个工作流，改用 `macos-26`。删除变量即可恢复默认值。两种构建机都要生成并校验同时含 `arm64` 和 `x86_64` 的通用程序。
+
 发布前先确认版本号、`Cargo.lock`、测试结果和要发布的提交。标签必须与 `Cargo.toml` 的 `version` 完全匹配，前面加 `v`。下面的命令仅用于**尚未发布的新版本**，推送标签会触发公开发布流程。
 
 ```bash
