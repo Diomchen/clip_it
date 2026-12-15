@@ -87,6 +87,37 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn long_hostnames_do_not_prevent_startup_or_reset_device_identity() {
+    let fixture = Fixture::new();
+    let sender = fixture.root.join("sender");
+    fs::create_dir(&sender).unwrap();
+    let id = Uuid::new_v4();
+    let prefix = "机".repeat(48);
+    // Older builds persisted the raw hostname before validating its length.
+    let identity = serde_json::json!({
+        "id": id, "name": format!("{prefix}.example.local"), "transfer_port": 42490,
+    });
+    let path = sender.join("identity.json");
+    fs::write(&path, identity.to_string()).unwrap();
+
+    for _ in 0..2 {
+        let result = fixture
+            .cli("sender")
+            .args(["trust", "list"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["id"], id.to_string());
+        assert_eq!(saved["name"], prefix);
+    }
+}
+
+#[test]
 fn receiver_recovers_after_startup_port_conflict() {
     let mut fixture = Fixture::new();
     let blocker = hold_port();

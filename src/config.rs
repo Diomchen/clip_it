@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 use crate::protocol::TRANSFER_PORT;
 
+const MAX_DEVICE_NAME_CHARS: usize = 48;
+const DEFAULT_DEVICE_NAME: &str = "ClipIt Device";
 const PAIRED_DEVICE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,7 +52,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            device_name: "ClipIt Device".into(),
+            device_name: DEFAULT_DEVICE_NAME.into(),
             device_emoji: crate::protocol::default_device_emoji(),
             transfer_port: TRANSFER_PORT,
             receive_policy: ReceivePolicy::Confirm,
@@ -137,6 +139,35 @@ pub fn loopback_only() -> bool {
 }
 
 impl Identity {
+    fn load_or_create(path: &Path) -> Result<Self> {
+        let _access = lock_file(path)?;
+        let saved = path.try_exists().context("检查 ClipIt 身份配置失败")?;
+        let mut identity: Self = if saved {
+            let bytes = fs::read(path).context("读取 ClipIt 身份配置失败")?;
+            serde_json::from_slice(&bytes).context("ClipIt 身份配置格式错误")?
+        } else {
+            Self {
+                id: Uuid::new_v4(),
+                name: hostname::get()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                emoji: crate::protocol::default_device_emoji(),
+                transfer_port: TRANSFER_PORT,
+            }
+        };
+
+        // Older builds saved the raw hostname before settings validation. Repair
+        // just the default name, preserving the UUID used for pairing and trust.
+        let name = name_from_hostname(&identity.name);
+        if !saved || name != identity.name {
+            identity.name = name;
+            write_atomic(path, &serde_json::to_vec_pretty(&identity)?)
+                .context("保存 ClipIt 身份配置失败")?;
+        }
+        Ok(identity)
+    }
+
     fn apply_settings(&mut self, settings: &Settings) {
         self.name.clone_from(&settings.device_name);
         self.emoji.clone_from(&settings.device_emoji);
@@ -174,35 +205,7 @@ impl AppConfig {
             .map(PathBuf::from)
             .or_else(|| dirs::config_dir().map(|path| path.join("clip-it")))
             .context("无法确定用户配置目录")?;
-        let identity_path = config_dir.join("identity.json");
-
-        let identity_lock = lock_file(&identity_path)?;
-        let mut identity = if identity_path.exists() {
-            let bytes = fs::read(&identity_path).context("读取 ClipIt 身份配置失败")?;
-            serde_json::from_slice(&bytes).context("ClipIt 身份配置格式错误")?
-        } else {
-            fs::create_dir_all(&config_dir).context("创建 ClipIt 配置目录失败")?;
-            let name = hostname::get()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .trim()
-                .to_owned();
-            let identity = Identity {
-                id: Uuid::new_v4(),
-                name: if name.is_empty() {
-                    "ClipIt Device".into()
-                } else {
-                    name
-                },
-                emoji: crate::protocol::default_device_emoji(),
-                transfer_port: TRANSFER_PORT,
-            };
-            write_atomic(&identity_path, &serde_json::to_vec_pretty(&identity)?)
-                .context("保存 ClipIt 身份配置失败")?;
-            identity
-        };
-
-        drop(identity_lock);
+        let mut identity = Identity::load_or_create(&config_dir.join("identity.json"))?;
         let settings = Settings::read(&config_dir.join("settings.json"), &identity)?;
         identity.apply_settings(&settings);
 
@@ -398,10 +401,26 @@ fn default_pair_expiry_millis() -> u64 {
     )
 }
 
+fn name_from_hostname(hostname: &str) -> String {
+    let name: String = hostname
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DEVICE_NAME_CHARS)
+        .collect();
+    match name.trim() {
+        "" => DEFAULT_DEVICE_NAME.into(),
+        name => name.to_owned(),
+    }
+}
+
 fn validate_settings(settings: &Settings) -> Result<()> {
     let name = settings.device_name.trim();
-    if name.is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
-        bail!("设备名称不能为空、不能包含控制字符，且最多 48 个字符");
+    if name.is_empty()
+        || name.chars().count() > MAX_DEVICE_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        bail!("设备名称不能为空、不能包含控制字符，且最多 {MAX_DEVICE_NAME_CHARS} 个字符");
     }
     let emoji = settings.device_emoji.trim();
     if emoji.is_empty() || emoji.chars().count() > 12 || emoji.chars().any(char::is_control) {
@@ -594,6 +613,23 @@ mod tests {
             ..Settings::default()
         };
         assert!(validate_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn automatic_names_clean_up_hostnames_without_relaxing_custom_name_validation() {
+        assert_eq!(name_from_hostname("  办公\nMac  "), "办公Mac");
+        assert_eq!(name_from_hostname("\0\t "), "ClipIt Device");
+        let long = "a".repeat(49);
+        assert_eq!(name_from_hostname(&long), "a".repeat(48));
+        for device_name in [long, "办公\nMac".into()] {
+            assert!(
+                validate_settings(&Settings {
+                    device_name,
+                    ..Settings::default()
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]
