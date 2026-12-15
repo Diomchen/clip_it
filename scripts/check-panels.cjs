@@ -51,6 +51,65 @@ async function checkLayout(page, name) {
   await page.setViewportSize({width:1180,height:850});
 }
 
+// Exercise changing discovery snapshots in a separate tab. No action from this
+// tab may reach a receiver (the real transfer path is tested below).
+async function checkTopology(context, url) {
+  const page = await context.newPage();
+  const peers = ['工作室 PC', '旅行 MacBook', '书房 iMac', '长名称💻</text><image onload="alert()">'].map((name,i) => ({
+    id:`00000000-0000-4000-8000-00000000000${i}`, name, addr:`192.168.1.${26+i}:42490`,
+    platform:['windows','macos','macos','other'][i], emoji:'💻', online:i !== 2,
+  }));
+  const data = {localName:'MacBook Pro',platform:'macos',localAddr:'192.168.1.12:42490',peers};
+  const sends = [];
+  let unavailable = false;
+  await page.route('**/api/**',route => {
+    const target = new URL(route.request().url());
+    if (target.pathname === '/api/state') return unavailable ? route.abort() : route.fulfill({json:data});
+    sends.push([target.pathname, target.searchParams.get('id')]);
+    return route.fulfill({json:{ok:true,message:'发送完成'}});
+  });
+  await page.goto(url);
+  const nodes = page.locator('#plot [aria-pressed]');
+  const recipient = page.locator('#recipient span');
+  await nodes.nth(2).waitFor();
+  assert.equal(await nodes.count(),3);
+  await checkLayout(page,'network');
+  await nodes.nth(2).click();
+  assert.equal(await recipient.textContent(),peers[2].name);
+  assert.equal(await page.locator('#action span').textContent(),'切换设备');
+  await nodes.nth(1).press('Space');
+  assert.equal(await recipient.textContent(),peers[1].name);
+  data.peers = [peers[1],peers[0],peers[2],peers[3]];
+  await nodes.first().filter({hasText:peers[1].name}).waitFor();
+  assert.equal(await nodes.first().getAttribute('aria-pressed'),'true');
+  assert(await nodes.first().evaluate(n => n === document.activeElement));
+  await page.locator('#showNearby').click();
+  await page.getByRole('button',{name:`选择：${peers[3].name}`}).click();
+  assert.equal(await recipient.textContent(),peers[3].name);
+  assert.equal(await page.locator('#plot image, #devices image').count(),0);
+  assert.match(await nodes.last().locator('.name').textContent(),/…$/);
+  assert.deepEqual(sends,[]);
+  await page.locator('#action').click();
+  await page.getByText('发送完成').waitFor();
+  assert.deepEqual(sends,[['/api/send',peers[3].id]]);
+  data.peers = [peers[0]];
+  await page.locator('#service').getByText('对方离线').waitFor();
+  assert.equal(await recipient.textContent(),peers[3].name);
+  assert.equal(await nodes.count(),2);
+  await nodes.first().click();
+  assert.equal(await recipient.textContent(),peers[0].name);
+  assert.equal(await nodes.count(),1);
+  unavailable = true;
+  await page.getByText('重新检查').waitFor();
+  assert.equal(await page.locator('#plot .packets').count(),0);
+  unavailable = false;
+  await page.locator('#action').click();
+  await page.getByText('已重新连接').waitFor();
+  assert.equal(sends.length,1);
+  await page.close();
+  console.log('Map selection by UUID, keyboard, long names, offline target and panel recovery OK');
+}
+
 async function main() {
   const browser = await chromium.launch({channel:'chrome', headless:true});
   try {
@@ -72,9 +131,13 @@ async function main() {
     const address = `127.0.0.1:${ports.PC}`;
     assert.equal((await fetch(new URL('/api/devices?token=bad', url))).status,403);
     await panel.goto(url);
-    await panel.getByText('本机可接收').waitFor();
+    const service = panel.locator('#service');
+    await service.getByText('本机可接收').waitFor();
+    assert.equal(await service.locator('code').textContent(),`127.0.0.1:${ports.Mac}`);
+    await panel.locator('#plot [data-slot="find"]').waitFor();
     await checkLayout(panel,'settings');
-    await panel.locator('#manual summary').click();
+    await panel.locator('#plot [data-slot="find"]').click();
+    assert(await panel.locator('#address').isVisible());
     await panel.locator('#address').fill(address);
     await panel.locator('#lookup button').click();
     await panel.getByRole('button',{name:'配对：PC'}).click();
@@ -83,21 +146,25 @@ async function main() {
     await confirmation.getByRole('button',{name:'拒绝'}).click();
     await panel.getByText(/未同意配对/).waitFor();
     assert(!fs.existsSync(path.join(root,'PC','paired-devices.json')));
-    await panel.getByRole('button',{name:'配对：PC'}).click();
+    await panel.keyboard.press('Escape');
+    await panel.getByRole('button',{name:'配对设备'}).click();
     await confirmation.goto(await receiver.nextUrl());
     await confirmation.getByRole('button',{name:'允许配对'}).click();
+    await panel.getByRole('button',{name:'管理配对'}).click();
     await panel.getByRole('button',{name:'断开：PC'}).waitFor();
-    await panel.getByText('已配对 · 对方未开启同步').waitFor();
+    await panel.locator('#devices').getByText('已配对 · 对方未开启同步').waitFor();
     await checkLayout(panel,'paired');
+    await panel.locator('#nearbyPanel .dismiss').click();
     console.log('Settings, live receiver, IP lookup and approved pairing OK');
 
     // A fresh picker has no memory of the IP lookup. It must recover the saved
     // address after both daemons restart in the opposite order, without UDP.
     sender.kill();
     receiver.kill();
-    await panel.getByText(/本机服务未就绪/).waitFor();
+    await service.getByText(/本机服务未就绪/).waitFor();
+    await panel.locator('#plot').getByText('本机未就绪').waitFor();
     sender = start('Mac','serve');
-    await panel.getByText('本机可接收').waitFor();
+    await service.getByText('本机可接收').waitFor();
     receiver = start('PC','serve');
     const folder = path.join(root,'旅行照片');
     fs.mkdirSync(folder);
@@ -107,10 +174,18 @@ async function main() {
     const pick = await context.newPage();
     const pickUrl = await picker.nextUrl();
     await pick.goto(pickUrl);
-    const send = pick.getByRole('button',{name:'发送：PC'});
+    const send = pick.getByRole('button',{name:'发送文件',exact:true});
     await send.waitFor();
+    assert.equal(await pick.locator('#recipient span').textContent(),'PC');
+    assert.deepEqual(await pick.locator('#plot .name').allTextContents(),['Mac','PC']);
     console.log('Paired receiver found after both processes restarted without UDP');
     await checkLayout(pick,'send');
+    await checkTopology(context,pickUrl);
+    await pick.locator('#plot [data-slot="local"]').press('Enter');
+    await pick.locator('#filesPanel').getByText(/hello & file/).waitFor();
+    await pick.keyboard.press('Escape');
+    await pick.locator('#showPhone').click();
+    await pick.locator('.qr svg').waitFor();
     const link = await pick.locator('#url').textContent();
     // Exercise the copy button without touching the tester's system clipboard.
     await pick.evaluate(() => Object.defineProperty(navigator,'clipboard', {value:{
@@ -131,14 +206,22 @@ async function main() {
     assert.equal(zip.readUInt32LE(0),0x04034b50);
     assert.equal(zip.readUInt32LE(zip.length-22),0x06054b50);
     await pick.getByText('已下载 2 次').waitFor();
+    await pick.keyboard.press('Escape');
     console.log('Mobile page, token rejection, single download and ZIP OK');
 
     for (const choice of ['拒绝','仅本次允许','始终允许此设备']) {
-      await send.click();
+      if (choice === '仅本次允许') {
+        await pick.locator('#recipient').click();
+        await pick.getByRole('button',{name:'发送：PC'}).click();
+      } else await send.click();
       await confirmation.goto(await receiver.nextUrl());
+      await pick.locator('#plot .packets').waitFor();
+      assert(await pick.locator('#action').isDisabled());
+      assert(await pick.locator('#close').isDisabled());
       await checkLayout(confirmation,'confirmation');
       await confirmation.getByRole('button',{name:choice}).click();
       await pick.getByText(choice === '拒绝' ? /未授权/ : /已发送 2 个文件/).waitFor();
+      await pick.locator('#plot .packets').waitFor({state:'detached'});
     }
     const received = path.join(root,'PC','incoming');
     const dest = path.join(received,fs.readdirSync(received)[0],'旅行照片');
@@ -160,6 +243,7 @@ async function main() {
     receiver = start('PC','serve');
     await receiver.nextLine(line => line.includes('正在监听'));
     const newAddress = `127.0.0.1:${ports.PC}`;
+    await panel.locator('#showNearby').click();
     await panel.locator('#manual summary').click();
     await panel.locator('#address').fill(newAddress);
     await panel.locator('#lookup button').click();
@@ -167,9 +251,12 @@ async function main() {
     assert.equal(JSON.parse(fs.readFileSync(path.join(root,'Mac','paired-devices.json'))).devices[0].addr,newAddress);
     await panel.getByRole('button',{name:'断开：PC'}).click();
     await panel.getByText('已与 PC 断开').waitFor();
+    await panel.keyboard.press('Escape');
     for (const device of ['Mac','PC']) assert.equal(JSON.parse(fs.readFileSync(path.join(root,device,'paired-devices.json'))).devices.length,0);
     const stale = await context.newPage();
     await stale.goto(await start('Mac','configure').nextUrl());
+    await panel.locator('#showSettings').click();
+    await checkLayout(panel,'preferences');
     await panel.getByRole('button',{name:'使用图标 🍎'}).click();
     await panel.locator('#name').fill('客厅 Mac & 主机');
     await panel.locator('#policy').selectOption('trusted-only');
@@ -181,9 +268,10 @@ async function main() {
     await panel.getByText(/无法使用此传输端口/).waitFor();
     await panel.locator('#port').fill(String(ports.Mac));
     sender.kill();
-    await panel.getByText(/本机服务未就绪/).waitFor();
+    await panel.locator('#localDetails').filter({hasText:'本机服务未就绪'}).waitFor();
     await panel.locator('#save').click();
     await panel.getByText(/设置已保存/).waitFor();
+    await stale.locator('#showSettings').click();
     await stale.locator('#name').fill('stale');
     await stale.locator('#save').click();
     await stale.getByText(/设置已在其他窗口更改/).waitFor();

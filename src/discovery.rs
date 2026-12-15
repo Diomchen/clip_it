@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::{
     config::{AppConfig, Identity, PairedDevices},
     protocol::{
-        Announcement, DISCOVERY_GROUP, DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION, Pong,
+        Announcement, DISCOVERY_GROUP, DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION, Platform,
+        Pong,
     },
     transfer::probe,
 };
@@ -22,6 +23,7 @@ pub struct Peer {
     pub id: Uuid,
     pub name: String,
     pub emoji: String,
+    pub platform: Platform,
     pub addr: SocketAddr,
     pub paired: bool,
     pub legacy: bool,
@@ -42,6 +44,7 @@ impl Peer {
         // Old v4 pongs only confirm manual transfer support. A broadcast
         // is not consent to receive automatically copied files.
         self.legacy = pong.receiver_id.is_none();
+        self.platform = pong.platform;
         self.paired = !self.legacy && pong.paired == Some(true);
         self.clipboard_sync = !self.legacy && pong.clipboard_sync == Some(true);
         Some(self)
@@ -152,6 +155,7 @@ impl Discovery {
                     id: device.id,
                     name: device.name.clone(),
                     emoji: device.emoji.clone(),
+                    platform: Platform::Other,
                     addr,
                     paired: false,
                     legacy: false,
@@ -230,6 +234,7 @@ impl Discovery {
                     id: announcement.id,
                     name: announcement.name,
                     emoji: announcement.emoji,
+                    platform: Platform::Other,
                     addr: SocketAddr::new(source.ip(), announcement.transfer_port),
                     paired: false,
                     legacy: false,
@@ -353,7 +358,7 @@ impl Nearby {
             .context("设备地址已变化，请重新查找")
     }
 
-    pub async fn locate(&self, address: &str) -> Result<String> {
+    pub async fn locate(&self, address: &str) -> Result<(Uuid, String)> {
         let address = match address.parse::<Ipv4Addr>() {
             Ok(ip) => SocketAddrV4::new(ip, crate::protocol::TRANSFER_PORT),
             Err(_) => address
@@ -373,11 +378,11 @@ impl Nearby {
                 .paired_devices
                 .remember_address(peer.id, peer.addr)?;
         }
-        let message = format!("已找到 {}", peer.name);
+        let found = (peer.id, peer.name.clone());
         let mut state = self.lock();
         state.direct = Some(peer.addr);
         state.seen.insert(peer.id, (peer, Instant::now()));
-        Ok(message)
+        Ok(found)
     }
 }
 
@@ -394,6 +399,7 @@ async fn direct_peer(addr: SocketAddr, identity: &Identity) -> Result<Peer> {
     Ok(Peer {
         id,
         name: pong.name.unwrap_or_else(|| addr.to_string()),
+        platform: pong.platform,
         emoji: pong
             .emoji
             .unwrap_or_else(crate::protocol::default_device_emoji),
@@ -414,6 +420,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "Older device".to_owned(),
             emoji: "📁".to_owned(),
+            platform: Platform::Other,
             addr: SocketAddr::from(([127, 0, 0, 1], 42490)),
             paired: true,
             legacy: false,
@@ -423,6 +430,7 @@ mod tests {
         assert!(peer.clone().verified(pong.clone(), false).is_none());
         let advertised = peer.verified(pong, true).unwrap();
         assert!(advertised.legacy);
+        assert_eq!(advertised.platform, Platform::Other);
         assert!(!advertised.paired && !advertised.clipboard_sync);
     }
 }

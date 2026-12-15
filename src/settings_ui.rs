@@ -13,17 +13,27 @@ use crate::{
     config::{AppConfig, PairedDevice, ReceivePolicy, Settings},
     discovery::Nearby,
     panel::{
-        html_escape, layout, open_browser, query_value, read_request, respond_action, respond_json,
-        respond_text,
+        LocalView, html_escape, layout, open_browser, query_value, read_request, respond_action,
+        respond_json, respond_text,
     },
+    protocol::Platform,
     transfer::{local_ready, set_peer_connection},
 };
+
+#[derive(Serialize)]
+struct DevicesView {
+    #[serde(flatten)]
+    local: LocalView,
+    ready: bool,
+    devices: Vec<DeviceView>,
+}
 
 #[derive(Serialize)]
 struct DeviceView {
     id: Uuid,
     name: String,
     emoji: String,
+    platform: Platform,
     addr: String,
     online: bool,
     paired: bool,
@@ -87,17 +97,15 @@ impl SettingsPanel {
                 .await;
             }
             ("GET", "/api/devices") => {
-                let ready = local_ready(&config.identity, None).await;
-                let snapshot = serde_json::json!({
-                    "ready": ready, "port":config.identity.transfer_port, "devices":self.devices()?,
-                    "localAddr":crate::phone::lan_ip().ok().map(|ip| std::net::SocketAddr::new(ip,config.identity.transfer_port).to_string()),
-                });
+                let snapshot = DevicesView {
+                    local: LocalView::from(&config.identity),
+                    ready: local_ready(&config.identity, None).await,
+                    devices: self.devices()?,
+                };
                 return respond_json(&mut stream, 200, &snapshot).await;
             }
             ("POST", "/api/locate") => {
-                self.nearby
-                    .locate(query_value(target, "addr").unwrap_or_default())
-                    .await
+                return crate::panel::locate(&mut stream, &self.nearby, target).await;
             }
             ("POST", "/api/connect") => self.change_link(target, true).await,
             ("POST", "/api/disconnect") => self.change_link(target, false).await,
@@ -139,6 +147,7 @@ impl SettingsPanel {
                 id: peer.id,
                 name: peer.name,
                 emoji: peer.emoji,
+                platform: peer.platform,
                 addr: peer.addr.to_string(),
                 online,
                 paired: linked,
@@ -150,6 +159,7 @@ impl SettingsPanel {
             id: device.id,
             name: device.name,
             emoji: device.emoji,
+            platform: Platform::Other,
             addr: device.addr.map(|a| a.to_string()).unwrap_or_default(),
             online: false,
             paired: true,
@@ -305,6 +315,9 @@ mod tests {
         assert!(page.contains("&lt;A&amp;B&gt;"));
         assert!(page.contains("token123"));
         assert!(page.contains("value=\"confirm\" selected"));
+        assert!(page.contains("id=\"plot\""));
+        assert!(page.contains("id=\"showSettings\""));
+        assert!(!page.contains("__HEADER__"));
         assert!(!page.contains("__DEVICE_"));
         assert!(!page.contains("__TOKEN__"));
         assert!(!page.contains("__CLIPBOARD_"));

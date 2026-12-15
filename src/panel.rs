@@ -1,5 +1,5 @@
 //! Small shared pieces for the embedded, dependency-free browser panels.
-use std::{process::Command, time::Duration};
+use std::{net::SocketAddr, process::Command, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -9,8 +9,36 @@ use tokio::{
     time,
 };
 
+use crate::{config::Identity, discovery::Nearby, protocol::Platform};
+
 pub const STYLE: &str = include_str!("panel.css");
-pub const BRAND: &str = r#"<header><span class="brand"><svg aria-hidden="true" viewBox="0 0 32 32"><path d="m8 9 7 7-7 7M19 22h6"/></svg>ClipIt</span><span>局域网文件传输</span></header>"#;
+pub const BRAND: &str = concat!(
+    "<header>",
+    include_str!("brand.html"),
+    "<span>局域网文件传输</span></header>"
+);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalView {
+    local_name: String,
+    platform: Platform,
+    local_addr: Option<SocketAddr>,
+    port: u16,
+}
+
+impl From<&Identity> for LocalView {
+    fn from(identity: &Identity) -> Self {
+        Self {
+            local_name: identity.name.clone(),
+            platform: Platform::current(),
+            local_addr: crate::phone::lan_ip()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, identity.transfer_port)),
+            port: identity.transfer_port,
+        }
+    }
+}
 
 pub fn open_browser(url: &str) -> Result<()> {
     if std::env::var_os("CLIP_IT_NO_BROWSER").is_some() {
@@ -122,11 +150,36 @@ pub async fn respond_action(stream: &mut TcpStream, result: Result<String>) -> R
     .await
 }
 
+// Return the verified UUID, not the address, so the panel selects the same
+// device even if discovery reports a different network interface on refresh.
+pub async fn locate(stream: &mut TcpStream, nearby: &Nearby, target: &str) -> Result<()> {
+    let addr = query_value(target, "addr").unwrap_or_default();
+    match nearby.locate(addr).await {
+        Ok((id, name)) => {
+            let body =
+                serde_json::json!({"ok": true, "id": id, "message": format!("已找到 {name}")});
+            respond_json(stream, 200, &body).await
+        }
+        Err(error) => respond_action(stream, Err(error)).await,
+    }
+}
+
 pub fn layout(template: &str, token: &str) -> String {
     template
-        .replace("__STYLE__", STYLE)
-        .replace("__BRAND__", BRAND)
+        .replace(
+            "__STYLE__",
+            concat!(
+                include_str!("panel.css"),
+                "\n",
+                include_str!("topology.css")
+            ),
+        )
+        .replace("__HEADER__", include_str!("panel_header.html"))
+        .replace("__BRAND__", include_str!("brand.html"))
         .replace("__DEVICES__", include_str!("devices.html"))
-        .replace("__SCRIPT__", include_str!("panel.js"))
+        .replace(
+            "__SCRIPT__",
+            concat!(include_str!("topology.js"), "\n", include_str!("panel.js")),
+        )
         .replace("__TOKEN__", token)
 }

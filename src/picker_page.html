@@ -7,20 +7,28 @@
 </head>
 <body>
 <main>
-  __BRAND__
-  <div class="intro"><h1>发送文件</h1><button id="close" type="button">结束分享</button></div>
-  <div class="scope">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h5l2 3h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM2 11h20"/></svg>
-    <div class="meta"><strong>__PAYLOAD_SUMMARY__</strong><p>__PAYLOAD_NAMES__</p></div>
-  </div>
-  <div class="columns">
-    __DEVICES__
-    <section class="phone">
-      <h2><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M10 18h4"/></svg>手机扫码下载</h2>
-      __PHONE_PANEL__
-    </section>
-  </div>
-  <footer>持有链接的人可在局域网内下载文件，传输未加密。下载完成后，请点击「结束分享」。</footer>
+  <header>
+    __HEADER__
+    <button type="button" id="showPhone" data-dialog="phonePanel" title="手机扫码下载" aria-label="手机扫码下载">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zm7 0v3m-4 4h-3m7 0h-1"/></svg><span>扫码下载</span>
+    </button>
+    <button id="close" type="button">结束分享</button>
+  </header>
+  __DEVICES__
+  <button class="context" data-dialog="filesPanel" type="button" title="查看待发送文件">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h5l2 3h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM2 11h20"/></svg>
+    <span><strong>__PAYLOAD_SUMMARY__</strong><small>__PAYLOAD_NAMES__</small></span>
+  </button>
+  <footer>传输未加密。局域网内持有链接的人均可下载，用完请点「结束分享」。</footer>
 </main>
+<dialog id="filesPanel" aria-labelledby="filesTitle">
+  <div class="heading"><h2 id="filesTitle">待发送文件</h2><button type="button" class="dismiss" aria-label="关闭待发送文件">×</button></div>
+  <strong>__PAYLOAD_SUMMARY__</strong><p>__PAYLOAD_NAMES__</p>
+</dialog>
+<dialog class="phone" id="phonePanel" aria-labelledby="phoneTitle">
+  <div class="heading"><h2 id="phoneTitle">手机扫码下载</h2><button type="button" class="dismiss" aria-label="关闭手机扫码下载">×</button></div>
+  __PHONE_PANEL__
+  <small>关闭此窗口不会停止分享。下载完毕后，请点「结束分享」。</small>
+</dialog>
 <script>__SCRIPT__</script>
 </body></html>

@@ -215,6 +215,7 @@ async fn receive_ping(mut stream: TcpStream, devices: &DeviceStores, message: Pi
             receiver_id: Some(devices.identity.id),
             name: Some(devices.identity.name.clone()),
             emoji: Some(devices.identity.emoji.clone()),
+            platform: crate::protocol::Platform::current(),
             process_id: local.then(std::process::id),
             paired: Some(paired),
             clipboard_sync: Some(devices.clipboard_sync),

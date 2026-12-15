@@ -60,6 +60,29 @@ pub struct Ping {
     pub sender: SenderIdentity,
 }
 
+/// Display hint only. Old v4 peers omit it and future platforms use the generic icon.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    MacOS,
+    Windows,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOS
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pong {
     pub ok: bool,
@@ -68,6 +91,8 @@ pub struct Pong {
     pub receiver_id: Option<Uuid>,
     pub name: Option<String>,
     pub emoji: Option<String>,
+    #[serde(default)]
+    pub platform: Platform,
     pub process_id: Option<u32>,
     pub paired: Option<bool>,
     pub clipboard_sync: Option<bool>,
@@ -152,6 +177,23 @@ pub struct Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_is_optional_and_unknown_hints_fall_back_to_generic() {
+        for hint in ["", r#", "platform":"unknown-os""#] {
+            let json = format!(r#"{{"ok":true,"message":"pong"{hint}}}"#);
+            let pong: Pong = serde_json::from_str(&json).unwrap();
+            assert_eq!(pong.platform, Platform::Other);
+        }
+        assert_eq!(
+            serde_json::to_string(&Platform::MacOS).unwrap(),
+            r#""macos""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Platform::Windows).unwrap(),
+            r#""windows""#
+        );
+    }
 
     #[test]
     fn old_announcement_defaults_to_no_connections() {

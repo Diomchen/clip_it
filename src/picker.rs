@@ -26,10 +26,11 @@ use crate::{
     config::{AppConfig, Identity},
     discovery::Nearby,
     panel::{
-        html_escape, layout, open_browser, query_value, read_request, respond_action, respond_json,
-        respond_text,
+        LocalView, html_escape, layout, open_browser, query_value, read_request, respond_action,
+        respond_json, respond_text,
     },
     phone::{self, PhoneShare},
+    protocol::Platform,
     transfer::send_paths,
 };
 
@@ -53,6 +54,8 @@ struct PickerContext {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StateView {
+    #[serde(flatten)]
+    local: LocalView,
     payload: PayloadView,
     peers: Vec<PeerView>,
     phone: Option<PhoneView>,
@@ -71,6 +74,7 @@ struct PeerView {
     id: Uuid,
     name: String,
     emoji: String,
+    platform: Platform,
     addr: String,
     online: bool,
 }
@@ -178,16 +182,7 @@ async fn handle_connection(mut stream: TcpStream, context: &PickerContext) -> Re
             respond_text(&mut stream, 200, "text/html; charset=utf-8", &context.page).await
         }
         ("GET", "/api/state") => respond_json(&mut stream, 200, &state_view(context)).await,
-        ("POST", "/api/locate") => {
-            respond_action(
-                &mut stream,
-                context
-                    .peers
-                    .locate(query_value(target, "addr").unwrap_or_default())
-                    .await,
-            )
-            .await
-        }
+        ("POST", "/api/locate") => crate::panel::locate(&mut stream, &context.peers, target).await,
         ("POST", "/api/send") => {
             respond_action(&mut stream, send_to_device(target, context).await).await
         }
@@ -216,12 +211,14 @@ fn state_view(context: &PickerContext) -> StateView {
             id: peer.id,
             name: peer.name,
             emoji: peer.emoji,
+            platform: peer.platform,
             addr: peer.addr.to_string(),
             online,
         })
         .collect();
     peers.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
     StateView {
+        local: LocalView::from(&context.identity),
         payload: PayloadView {
             files: context.payload_files,
             bytes: context.payload_bytes,
@@ -319,6 +316,9 @@ mod tests {
         assert!(page.contains("3 个文件"));
         assert!(page.contains("暂时无法分享给手机"));
         assert!(page.contains("id=\"devices\""));
+        assert!(page.contains("id=\"plot\""));
+        assert!(page.contains("drawTopology"));
+        assert!(!page.contains("__HEADER__"));
         assert!(page.contains("/api/state"));
         assert!(page.contains("/api/send"));
         assert!(page.contains("/api/close"));
