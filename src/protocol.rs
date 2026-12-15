@@ -7,12 +7,7 @@ pub const DISCOVERY_GROUP: &str = "239.255.42.89";
 pub const DISCOVERY_PORT: u16 = 42_489;
 pub const TRANSFER_PORT: u16 = 42_490;
 pub const TRAY_INSTANCE_PORT: u16 = 42_491;
-/// KVM 输入数据面。独立的 UDP 端口，与文件传输的 TCP 通道完全分离。
-pub const KVM_INPUT_PORT: u16 = 42_492;
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
-pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 100_000_000;
 
 pub fn default_device_emoji() -> String {
     "📋".into()
@@ -24,8 +19,6 @@ pub enum Request {
     FileTransfer(Manifest),
     FileChunk(FileChunk),
     CompleteTransfer(CompleteTransfer),
-    ClipboardText(ClipboardText),
-    ClipboardImage(ClipboardImage),
     Ping(Ping),
     Connection(ConnectionUpdate),
     Benchmark(BenchmarkRequest),
@@ -62,28 +55,22 @@ pub enum TransferIntent {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ClipboardText {
-    pub version: u16,
-    pub sender: SenderIdentity,
-    pub event_id: Uuid,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ClipboardImage {
-    pub version: u16,
-    pub sender: SenderIdentity,
-    pub event_id: Uuid,
-    pub width: u32,
-    pub height: u32,
-    pub length: u64,
-    pub blake3: [u8; 32],
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ping {
     pub version: u16,
     pub sender: SenderIdentity,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pong {
+    pub ok: bool,
+    pub message: String,
+    // Older v4 receivers only return ok and message.
+    pub receiver_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub emoji: Option<String>,
+    pub process_id: Option<u32>,
+    pub paired: Option<bool>,
+    pub clipboard_sync: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,6 +80,7 @@ pub struct ConnectionUpdate {
     #[serde(default = "default_device_emoji")]
     pub emoji: String,
     pub connected: bool,
+    pub transfer_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

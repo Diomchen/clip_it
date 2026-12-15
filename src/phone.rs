@@ -26,10 +26,10 @@ use tokio::{
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::panel::{BRAND, STYLE, html_escape, query_value, read_request};
 use crate::protocol::{DISCOVERY_GROUP, DISCOVERY_PORT};
 
 const STREAM_BUFFER: usize = 1024 * 1024;
-const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_LISTED_ROWS: usize = 800;
 const ZIP32_LIMIT: u64 = u32::MAX as u64;
 const ZIP_LOCAL_HEADER: u64 = 30;
@@ -153,12 +153,12 @@ impl PhoneShare {
             bail!("没有可分享的文件");
         }
         let ip = lan_ip()?;
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+        let listener = TcpListener::bind((ip, 0))
             .await
             .context("绑定手机分享端口失败")?;
         let port = listener.local_addr()?.port();
         let token = Uuid::new_v4().simple().to_string();
-        let url = format!("http://{ip}:{port}/?t={token}");
+        let url = format!("http://{}/?t={token}", std::net::SocketAddr::new(ip, port));
         let qr_svg = qr_svg(&url)?;
         let total_bytes = entries.iter().map(|entry| entry.size).sum();
         let zip_plan = if entries.len() > 1 {
@@ -204,7 +204,10 @@ impl PhoneShare {
 /// towards the target. The discovery multicast route is probed first and
 /// RFC1918 addresses win, so VPN/TUN adapters that capture the default route
 /// (and hand out unreachable addresses) do not hijack the QR link.
-fn lan_ip() -> Result<IpAddr> {
+pub fn lan_ip() -> Result<IpAddr> {
+    if crate::config::loopback_only() {
+        return Ok(Ipv4Addr::LOCALHOST.into());
+    }
     if let Some(value) = std::env::var_os("CLIP_IT_PHONE_IP") {
         return value
             .to_string_lossy()
@@ -276,10 +279,7 @@ async fn serve(listener: TcpListener, context: Arc<ShareContext>) {
 }
 
 async fn handle(mut stream: TcpStream, context: &ShareContext) -> Result<()> {
-    if let Ok(mut guard) = context.last_activity.lock() {
-        *guard = Instant::now();
-    }
-    let head = read_head(&mut stream).await?;
+    let head = read_request(&mut stream).await?;
     let target = head
         .lines()
         .next()
@@ -287,6 +287,9 @@ async fn handle(mut stream: TcpStream, context: &ShareContext) -> Result<()> {
         .unwrap_or("/");
     if query_value(target, "t") != Some(context.token.as_str()) {
         return respond_text(&mut stream, 403, "text/plain; charset=utf-8", "Forbidden").await;
+    }
+    if let Ok(mut guard) = context.last_activity.lock() {
+        *guard = Instant::now();
     }
     let path = target.split('?').next().unwrap_or("/");
     if path == "/" {
@@ -299,8 +302,9 @@ async fn handle(mut stream: TcpStream, context: &ShareContext) -> Result<()> {
             .and_then(|index| context.entries.get(index));
         return match entry {
             Some(entry) => {
+                stream_file(&mut stream, entry).await?;
                 context.downloads.fetch_add(1, Ordering::Relaxed);
-                stream_file(&mut stream, entry).await
+                Ok(())
             }
             None => respond_text(&mut stream, 404, "text/plain; charset=utf-8", "Not found").await,
         };
@@ -308,8 +312,9 @@ async fn handle(mut stream: TcpStream, context: &ShareContext) -> Result<()> {
     if path == "/zip" {
         return match &context.zip_plan {
             Some(plan) => {
+                stream_zip(&mut stream, &context.entries, plan).await?;
                 context.downloads.fetch_add(1, Ordering::Relaxed);
-                stream_zip(&mut stream, &context.entries, plan).await
+                Ok(())
             }
             None => respond_text(&mut stream, 404, "text/plain; charset=utf-8", "Not found").await,
         };
@@ -530,12 +535,6 @@ fn percent_encode(value: &str) -> String {
     encoded
 }
 
-async fn read_head(stream: &mut TcpStream) -> Result<String> {
-    let mut data = vec![0_u8; MAX_REQUEST_BYTES];
-    let length = stream.read(&mut data).await?;
-    Ok(String::from_utf8_lossy(&data[..length]).into_owned())
-}
-
 async fn respond_text(
     stream: &mut TcpStream,
     status: u16,
@@ -557,7 +556,7 @@ async fn respond_text(
 }
 
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -579,76 +578,40 @@ fn phone_page(
     token: &str,
 ) -> String {
     let mut rows = String::new();
-    for (index, entry) in entries.iter().take(MAX_LISTED_ROWS).enumerate() {
+    let limit = if zip_available {
+        MAX_LISTED_ROWS
+    } else {
+        entries.len()
+    };
+    for (index, entry) in entries.iter().take(limit).enumerate() {
         rows.push_str(&format!(
             "<li><a href=\"/f/{index}?t={token}\" download><span class=\"name\">{}</span><span class=\"size\">{}</span></a></li>",
             html_escape(&entry.name),
             format_bytes(entry.size)
         ));
     }
-    let overflow = if entries.len() > MAX_LISTED_ROWS {
+    let overflow = if entries.len() > limit {
         format!(
             "<p class=\"more\">… 其余 {} 个文件请使用打包下载</p>",
-            entries.len() - MAX_LISTED_ROWS
+            entries.len() - limit
         )
     } else {
         String::new()
     };
     let zip_button = if zip_available {
-        format!(
-            "<a class=\"zip\" href=\"/zip?t={token}\" download>[ 打包下载全部 · STORED ZIP ]</a>"
-        )
+        format!("<a class=\"primary zip\" href=\"/zip?t={token}\" download>下载全部文件（ZIP）</a>")
     } else {
         String::new()
     };
     format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>CLIP-IT PHONE LINK</title><style>\
-:root{{color-scheme:dark;--p:#ffb000;--pd:#8f6c1c;--pb:#ffdf8a}}*{{box-sizing:border-box;margin:0}}\
-html{{background:#020101}}body{{min-height:100vh;background:radial-gradient(ellipse at 50% 30%,#0d0803 0,#020101 80%);color:var(--p);font:13px/1.6 \"Cascadia Mono\",Consolas,ui-monospace,Menlo,monospace;padding:18px 10px 44px;text-shadow:0 0 6px rgba(255,176,0,.3)}}\
-body:before{{content:\"\";position:fixed;inset:0;pointer-events:none;z-index:60;background:repeating-linear-gradient(0deg,transparent 0 2px,rgba(0,0,0,.22) 2px 3px)}}\
-.screen{{max-width:640px;margin:auto;border:3px double var(--pd);background:rgba(8,5,1,.8);box-shadow:0 0 34px rgba(255,176,0,.08);padding-bottom:12px}}\
-.bar{{display:flex;justify-content:space-between;gap:8px;padding:3px 10px;background:var(--p);color:#060402;text-shadow:none;font-weight:700}}\
-.bar .blink{{animation:blink 1.1s steps(1) infinite}}\
-.pline{{padding:4px 10px 0;overflow-wrap:anywhere}}.dim{{color:var(--pd)}}\
-.rule{{display:flex;white-space:nowrap;color:var(--pd);padding:0 10px;margin-top:8px}}.rule b{{color:var(--p);font-weight:400}}.rule i{{flex:1;overflow:hidden;font-style:normal}}\
-.zip{{display:block;margin:8px 10px 4px;padding:10px;border:1px solid var(--p);color:var(--pb);font-weight:700;text-align:center;text-decoration:none}}\
-.zip:active{{background:var(--p);color:#060402;text-shadow:none}}\
-ul{{list-style:none;padding:2px 0}}\
-li a{{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:9px 10px;color:var(--p);text-decoration:none;border-bottom:1px dashed rgba(143,108,28,.4)}}\
-li a:active{{background:rgba(255,176,0,.12)}}\
-.name{{overflow-wrap:anywhere}}.name:before{{content:\"> \";color:var(--pd)}}\
-.size{{flex:0 0 auto;color:var(--pd);text-shadow:none}}\
-.more{{padding:4px 10px;color:var(--pd)}}\
-footer{{margin:10px 10px 0;padding-top:8px;border-top:1px dashed rgba(143,108,28,.5);color:var(--pd);font-size:11px;line-height:1.8}}footer:before{{content:\"SYS_NOTE: \";color:var(--p)}}\
-@keyframes blink{{0%,55%{{opacity:1}}56%,100%{{opacity:0}}}}\
-@media(prefers-reduced-motion:reduce){{*{{animation:none!important}}}}\
-</style></head><body><div class=\"screen\"><div class=\"bar\"><span>▌CLIP-IT PHONE LINK</span><span>CARRIER:<span class=\"blink\">OK</span></span></div>\
-<div class=\"pline dim\">FROM.....: {}</div>\
-<div class=\"pline\">PAYLOAD..: {} 个文件 · {}</div>\
-<div class=\"rule\"><b>─┤ FILES ├</b><i>──────────────────────────────────────────────────────────</i></div>\
-{zip_button}<ul>{rows}</ul>{overflow}\
-<footer>仅限同一局域网访问，链接含一次性令牌。传输不加密，请勿在公共 Wi-Fi 使用；下载完成后在电脑端结束会话。</footer></div></body></html>",
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>下载文件 · ClipIt</title><style>{STYLE}</style>
+        <body><main class="compact">{BRAND}<section><h1>下载文件</h1><p>来自 {} · {} 个文件 · {}</p>
+        {zip_button}<ul class="files">{rows}</ul>{overflow}</section>
+        <footer>仅在可信局域网内使用。下载后，请在电脑上结束分享。</footer></main></body></html>"#,
         html_escape(device_name),
         entries.len(),
         format_bytes(total_bytes)
     )
-}
-
-fn query_value<'a>(target: &'a str, key: &str) -> Option<&'a str> {
-    target.split_once('?')?.1.split('&').find_map(|part| {
-        part.split_once('=')
-            .filter(|(name, _)| *name == key)
-            .map(|(_, value)| value)
-    })
-}
-
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 #[cfg(test)]

@@ -309,3 +309,18 @@ pub fn startup_remove() -> Result<()> {
 pub fn startup_enabled() -> bool {
     false
 }
+
+// A user who unchecks the menu item must not be opted back in on next launch.
+pub fn set_startup(config_dir: &std::path::Path, enabled: bool) -> Result<()> {
+    let disabled = config_dir.join("startup-disabled");
+    if enabled {
+        startup_install()?;
+        if disabled.exists() {
+            std::fs::remove_file(disabled)?;
+        }
+    } else {
+        startup_remove()?;
+        std::fs::write(disabled, [])?;
+    }
+    Ok(())
+}

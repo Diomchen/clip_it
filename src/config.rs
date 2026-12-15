@@ -2,8 +2,8 @@ use std::{
     collections::BTreeMap,
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,7 +29,6 @@ pub struct Identity {
 pub struct AppConfig {
     pub config_dir: PathBuf,
     pub identity: Identity,
-    pub device_name: String,
     pub download_dir: PathBuf,
     pub settings: Settings,
     pub trusted_devices: TrustedDevices,
@@ -46,53 +45,6 @@ pub struct Settings {
     pub transfer_port: u16,
     pub receive_policy: ReceivePolicy,
     pub clipboard_sync: bool,
-    /// 跨屏键鼠共享。配置一次即可，之后光标滑到边缘就自动切换。
-    #[serde(default)]
-    pub kvm: KvmSettings,
-}
-
-/// 跨屏键鼠共享的持久化配置。
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct KvmSettings {
-    pub enabled: bool,
-    /// 对端设备名。留空表示还没配对端；靠局域网发现按名字解析出地址。
-    pub peer_name: String,
-    /// 本机哪条边通向对端。
-    pub edge: KvmEdgeSetting,
-    /// 共享口令。M5 配对落地前的临时手段，两端必须一致。
-    pub secret: String,
-    /// 贴边后还要继续朝外推多少像素才切换。设为 1 即「碰到边缘立刻切」。
-    pub switch_threshold: i32,
-}
-
-impl Default for KvmSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            peer_name: String::new(),
-            edge: KvmEdgeSetting::Right,
-            secret: String::new(),
-            switch_threshold: 24,
-        }
-    }
-}
-
-impl KvmSettings {
-    /// 配置是否完整到可以启动会话。
-    pub fn is_ready(&self) -> bool {
-        self.enabled && !self.peer_name.trim().is_empty() && !self.secret.is_empty()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum KvmEdgeSetting {
-    Left,
-    #[default]
-    Right,
-    Top,
-    Bottom,
 }
 
 impl Default for Settings {
@@ -103,7 +55,6 @@ impl Default for Settings {
             transfer_port: TRANSFER_PORT,
             receive_policy: ReceivePolicy::Confirm,
             clipboard_sync: true,
-            kvm: KvmSettings::default(),
         }
     }
 }
@@ -129,7 +80,6 @@ pub struct TrustedDevice {
 #[derive(Clone, Debug)]
 pub struct TrustedDevices {
     path: Arc<PathBuf>,
-    entries: Arc<Mutex<BTreeMap<Uuid, String>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,13 +89,14 @@ pub struct PairedDevice {
     #[serde(default = "crate::protocol::default_device_emoji")]
     pub emoji: String,
     #[serde(default)]
+    pub addr: Option<SocketAddr>,
+    #[serde(default)]
     expires_at_millis: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct PairedDevices {
     path: Arc<PathBuf>,
-    access: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -158,6 +109,65 @@ struct TrustedDevicesFile {
     devices: Vec<TrustedDevice>,
 }
 
+// Tray, receiver, picker and settings are separate processes. Serialize writes
+// across them, and publish whole JSON documents so readers never see a prefix.
+fn lock_file(path: &Path) -> Result<fs::File> {
+    fs::create_dir_all(path.parent().context("配置路径无效")?)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    file.lock().context("锁定 ClipIt 配置失败")?;
+    Ok(file)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(result?)
+}
+
+/// Isolate local diagnostics and panel tests from the real LAN.
+pub fn loopback_only() -> bool {
+    std::env::var_os("CLIP_IT_LOOPBACK_ONLY").is_some()
+}
+
+impl Identity {
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.name.clone_from(&settings.device_name);
+        self.emoji.clone_from(&settings.device_emoji);
+        self.transfer_port = settings.transfer_port;
+    }
+}
+
+impl Settings {
+    fn read(path: &Path, identity: &Identity) -> Result<Self> {
+        let mut settings = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).context("ClipIt 设置格式错误")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
+                device_name: identity.name.clone(),
+                device_emoji: identity.emoji.clone(),
+                transfer_port: identity.transfer_port,
+                ..Self::default()
+            },
+            Err(e) => return Err(e).context("读取 ClipIt 设置失败"),
+        };
+        if settings.device_name.trim().is_empty() {
+            settings.device_name = identity.name.clone();
+        }
+        validate_settings(&settings)?;
+        Ok(settings)
+    }
+
+    pub fn needs_restart(&self, updated: &Self) -> bool {
+        self.transfer_port != updated.transfer_port || self.clipboard_sync != updated.clipboard_sync
+    }
+}
+
 impl AppConfig {
     pub fn load_or_create() -> Result<Self> {
         let config_dir = std::env::var_os("CLIP_IT_CONFIG_DIR")
@@ -166,6 +176,7 @@ impl AppConfig {
             .context("无法确定用户配置目录")?;
         let identity_path = config_dir.join("identity.json");
 
+        let identity_lock = lock_file(&identity_path)?;
         let mut identity = if identity_path.exists() {
             let bytes = fs::read(&identity_path).context("读取 ClipIt 身份配置失败")?;
             serde_json::from_slice(&bytes).context("ClipIt 身份配置格式错误")?
@@ -186,30 +197,14 @@ impl AppConfig {
                 emoji: crate::protocol::default_device_emoji(),
                 transfer_port: TRANSFER_PORT,
             };
-            fs::write(&identity_path, serde_json::to_vec_pretty(&identity)?)
+            write_atomic(&identity_path, &serde_json::to_vec_pretty(&identity)?)
                 .context("保存 ClipIt 身份配置失败")?;
             identity
         };
 
-        let settings_path = config_dir.join("settings.json");
-        let mut settings = if settings_path.exists() {
-            let bytes = fs::read(&settings_path).context("读取 ClipIt 设置失败")?;
-            serde_json::from_slice::<Settings>(&bytes).context("ClipIt 设置格式错误")?
-        } else {
-            Settings {
-                device_name: identity.name.clone(),
-                device_emoji: identity.emoji.clone(),
-                transfer_port: identity.transfer_port,
-                ..Settings::default()
-            }
-        };
-        if settings.device_name.trim().is_empty() {
-            settings.device_name = identity.name.clone();
-        }
-        validate_settings(&settings)?;
-        identity.name.clone_from(&settings.device_name);
-        identity.emoji.clone_from(&settings.device_emoji);
-        identity.transfer_port = settings.transfer_port;
+        drop(identity_lock);
+        let settings = Settings::read(&config_dir.join("settings.json"), &identity)?;
+        identity.apply_settings(&settings);
 
         let download_dir = std::env::var_os("CLIP_IT_DOWNLOAD_DIR")
             .map(PathBuf::from)
@@ -224,7 +219,6 @@ impl AppConfig {
 
         Ok(Self {
             config_dir,
-            device_name: identity.name.clone(),
             identity,
             download_dir,
             settings,
@@ -235,19 +229,29 @@ impl AppConfig {
 
     pub fn listen_addr(&self) -> SocketAddr {
         SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(if loopback_only() {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            }),
             self.identity.transfer_port,
         )
     }
 
+    pub fn reload_settings(&mut self) -> Result<()> {
+        self.settings = Settings::read(&self.config_dir.join("settings.json"), &self.identity)?;
+        self.identity.apply_settings(&self.settings);
+        Ok(())
+    }
+
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
         validate_settings(settings)?;
-        fs::create_dir_all(&self.config_dir).context("创建 ClipIt 配置目录失败")?;
-        fs::write(
-            self.config_dir.join("settings.json"),
-            serde_json::to_vec_pretty(settings)?,
-        )
-        .context("保存 ClipIt 设置失败")
+        let path = self.config_dir.join("settings.json");
+        let _access = lock_file(&path)?;
+        if Settings::read(&path, &self.identity)? != self.settings {
+            bail!("设置已在其他窗口更改，请重新打开设置后再保存。");
+        }
+        write_atomic(&path, &serde_json::to_vec_pretty(settings)?).context("保存 ClipIt 设置失败")
     }
 }
 
@@ -255,17 +259,20 @@ impl PairedDevices {
     pub(crate) fn load(path: PathBuf) -> Result<Self> {
         let store = Self {
             path: Arc::new(path),
-            access: Arc::new(Mutex::new(())),
         };
         store.read_entries()?;
         Ok(store)
     }
 
     pub fn list(&self) -> Result<Vec<PairedDevice>> {
-        let _access = self
-            .access
-            .lock()
-            .map_err(|_| anyhow::anyhow!("已连接设备列表锁已损坏"))?;
+        // Writers publish atomically. Ordinary discovery reads need no lock;
+        // only re-read under the write lock for migration or expiry.
+        let entries = self.read_entries()?;
+        let now = unix_millis();
+        if entries.values().all(|d| d.expires_at_millis > now) {
+            return Ok(entries.into_values().collect());
+        }
+        let _access = lock_file(&self.path)?;
         let mut entries = self.read_entries()?;
         let before = entries.len();
         let now = unix_millis();
@@ -284,10 +291,7 @@ impl PairedDevices {
     }
 
     pub fn add(&self, mut device: PairedDevice) -> Result<()> {
-        let _access = self
-            .access
-            .lock()
-            .map_err(|_| anyhow::anyhow!("已连接设备列表锁已损坏"))?;
+        let _access = lock_file(&self.path)?;
         let mut entries = self.read_entries()?;
         device.expires_at_millis = default_pair_expiry_millis();
         entries.insert(device.id, device);
@@ -295,16 +299,34 @@ impl PairedDevices {
     }
 
     pub fn remove(&self, id: Uuid) -> Result<bool> {
-        let _access = self
-            .access
-            .lock()
-            .map_err(|_| anyhow::anyhow!("已连接设备列表锁已损坏"))?;
+        let _access = lock_file(&self.path)?;
         let mut entries = self.read_entries()?;
         let removed = entries.remove(&id).is_some();
         if removed {
             self.save(&entries)?;
         }
         Ok(removed)
+    }
+
+    /// Only refresh a live link. A late probe must not re-add a disconnected device.
+    pub fn remember_address(&self, id: Uuid, addr: SocketAddr) -> Result<()> {
+        if !self
+            .read_entries()?
+            .get(&id)
+            .is_some_and(|d| d.needs_refresh(addr))
+        {
+            return Ok(());
+        }
+        let _access = lock_file(&self.path)?;
+        let mut entries = self.read_entries()?;
+        if let Some(device) = entries.get_mut(&id)
+            && device.needs_refresh(addr)
+        {
+            device.addr = Some(addr);
+            device.expires_at_millis = default_pair_expiry_millis();
+            self.save(&entries)?;
+        }
+        Ok(())
     }
 
     fn read_entries(&self) -> Result<BTreeMap<Uuid, PairedDevice>> {
@@ -334,16 +356,25 @@ impl PairedDevices {
         if bytes.len() > 1024 * 1024 {
             bail!("已连接设备列表过大");
         }
-        fs::write(self.path.as_ref(), bytes).context("保存已连接设备列表失败")
+        write_atomic(&self.path, &bytes).context("保存已连接设备列表失败")
     }
 }
 
 impl PairedDevice {
+    fn needs_refresh(&self, addr: SocketAddr) -> bool {
+        const DAY_MILLIS: u64 = 24 * 60 * 60 * 1_000;
+        self.expires_at_millis > unix_millis()
+            && (self.addr != Some(addr)
+                || self.expires_at_millis.saturating_add(DAY_MILLIS)
+                    <= default_pair_expiry_millis())
+    }
+
     pub fn new(id: Uuid, name: String, emoji: String) -> Self {
         Self {
             id,
             name,
             emoji,
+            addr: None,
             expires_at_millis: default_pair_expiry_millis(),
         }
     }
@@ -385,37 +416,25 @@ fn validate_settings(settings: &Settings) -> Result<()> {
     {
         bail!("传输端口必须为 1-65535，且不能使用 ClipIt 保留端口");
     }
-    validate_kvm(&settings.kvm)?;
-    Ok(())
-}
-
-fn validate_kvm(kvm: &KvmSettings) -> Result<()> {
-    let peer = kvm.peer_name.trim();
-    if peer.chars().count() > 48 || peer.chars().any(char::is_control) {
-        bail!("跨屏对端名称最多 48 个字符，且不能包含控制字符");
-    }
-    if kvm.secret.chars().count() > 128 || kvm.secret.chars().any(char::is_control) {
-        bail!("跨屏共享口令最多 128 个字符，且不能包含控制字符");
-    }
-    if !(1..=1000).contains(&kvm.switch_threshold) {
-        bail!("跨屏切换阈值必须为 1-1000 像素");
-    }
-    if kvm.enabled && peer.is_empty() {
-        bail!("启用跨屏共享前必须先指定对端设备名");
-    }
-    if kvm.enabled && kvm.secret.is_empty() {
-        bail!("启用跨屏共享前必须先设置共享口令");
-    }
     Ok(())
 }
 
 impl TrustedDevices {
     fn load(path: PathBuf) -> Result<Self> {
-        let entries = if path.exists() {
-            if fs::metadata(&path)?.len() > 1024 * 1024 {
+        let store = Self {
+            path: Arc::new(path),
+        };
+        store.read_entries()?;
+        Ok(store)
+    }
+
+    fn read_entries(&self) -> Result<BTreeMap<Uuid, String>> {
+        let path = self.path.as_ref();
+        Ok(if path.exists() {
+            if fs::metadata(path)?.len() > 1024 * 1024 {
                 bail!("可信设备列表过大");
             }
-            let bytes = fs::read(&path).context("读取可信设备列表失败")?;
+            let bytes = fs::read(path).context("读取可信设备列表失败")?;
             let stored: TrustedDevicesFile =
                 serde_json::from_slice(&bytes).context("可信设备列表格式错误")?;
             stored
@@ -425,69 +444,43 @@ impl TrustedDevices {
                 .collect()
         } else {
             BTreeMap::new()
-        };
-        Ok(Self {
-            path: Arc::new(path),
-            entries: Arc::new(Mutex::new(entries)),
         })
     }
 
     pub fn contains(&self, id: Uuid) -> Result<bool> {
-        Ok(self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("可信设备列表锁已损坏"))?
-            .contains_key(&id))
+        Ok(self.read_entries()?.contains_key(&id))
     }
 
     pub fn list(&self) -> Result<Vec<TrustedDevice>> {
         Ok(self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("可信设备列表锁已损坏"))?
-            .iter()
-            .map(|(id, name)| TrustedDevice {
-                id: *id,
-                name: name.clone(),
-            })
+            .read_entries()?
+            .into_iter()
+            .map(|(id, name)| TrustedDevice { id, name })
             .collect())
     }
 
     pub fn add(&self, device: TrustedDevice) -> Result<()> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("可信设备列表锁已损坏"))?;
-        let mut updated = entries.clone();
-        updated.insert(device.id, device.name);
-        self.save(&updated)?;
-        *entries = updated;
-        Ok(())
+        let _access = lock_file(&self.path)?;
+        let mut entries = self.read_entries()?;
+        entries.insert(device.id, device.name);
+        self.save(&entries)
     }
 
     pub fn remove(&self, id: Uuid) -> Result<bool> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("可信设备列表锁已损坏"))?;
-        let mut updated = entries.clone();
-        let removed = updated.remove(&id).is_some();
+        let _access = lock_file(&self.path)?;
+        let mut entries = self.read_entries()?;
+        let removed = entries.remove(&id).is_some();
         if removed {
-            self.save(&updated)?;
-            *entries = updated;
+            self.save(&entries)?;
         }
         Ok(removed)
     }
 
     pub fn clear(&self) -> Result<usize> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("可信设备列表锁已损坏"))?;
-        let count = entries.len();
+        let _access = lock_file(&self.path)?;
+        let count = self.read_entries()?.len();
         if count > 0 {
             self.save(&BTreeMap::new())?;
-            entries.clear();
         }
         Ok(count)
     }
@@ -508,7 +501,7 @@ impl TrustedDevices {
         if bytes.len() > 1024 * 1024 {
             bail!("可信设备列表过大");
         }
-        fs::write(self.path.as_ref(), bytes).context("保存可信设备列表失败")
+        write_atomic(&self.path, &bytes).context("保存可信设备列表失败")
     }
 }
 
@@ -536,6 +529,7 @@ mod tests {
         let reloaded = TrustedDevices::load(path).unwrap();
         assert!(reloaded.contains(id).unwrap());
         assert!(reloaded.remove(id).unwrap());
+        assert!(!store.contains(id).unwrap());
         assert!(!reloaded.remove(id).unwrap());
         let _ = fs::remove_dir_all(root);
     }
@@ -572,6 +566,7 @@ mod tests {
                     id,
                     name: "过期设备".into(),
                     emoji: "⌛".into(),
+                    addr: None,
                     expires_at_millis: unix_millis().saturating_sub(1),
                 },
             )]))

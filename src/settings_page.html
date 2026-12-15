@@ -1,130 +1,46 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CLIP-IT TERMINAL</title>
-<style>
-:root{color-scheme:dark;--p:#ffb000;--pd:#8f6c1c;--pb:#ffdf8a;--bg:#060402;--lh:16px}
-*{box-sizing:border-box;margin:0}
-html{background:#020101}
-body{min-height:100vh;display:grid;place-items:center;padding:26px 10px;background:radial-gradient(ellipse at 50% 42%,#0d0803 0,#020101 78%);color:var(--p);font:13px/var(--lh) "Cascadia Mono","SFMono-Regular",Consolas,ui-monospace,monospace;text-shadow:0 0 7px rgba(255,176,0,.32)}
-body:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:60;background:repeating-linear-gradient(0deg,transparent 0 2px,rgba(0,0,0,.22) 2px 3px)}
-body:after{content:"";position:fixed;inset:0;pointer-events:none;z-index:61;background:radial-gradient(ellipse at 50% 50%,transparent 58%,rgba(0,0,0,.55) 100%)}
-::selection{background:var(--p);color:#060402;text-shadow:none}
-.screen{width:min(84ch,100%);border:3px double var(--pd);padding:0 0 12px;background:rgba(8,5,1,.8);box-shadow:0 0 44px rgba(255,176,0,.09),inset 0 0 70px rgba(255,176,0,.045);animation:flicker 6.4s steps(1) infinite}
-.bar{display:flex;justify-content:space-between;gap:8px;padding:2px 10px;background:var(--p);color:#060402;text-shadow:none;font-weight:700;letter-spacing:.04em}
-.bar .blink{animation:blink 1.1s steps(1) infinite}
-.rule{display:flex;white-space:nowrap;color:var(--pd);padding:0 10px;margin-top:8px}
-.rule b{color:var(--p);font-weight:400}
-.rule i{flex:1;overflow:hidden;font-style:normal}
-.rule .tail{flex:0 0 auto;color:var(--p)}
-.maprel{position:relative;padding:2px 10px 0}
-pre#grid{font:inherit;line-height:var(--lh);min-height:calc(var(--lh) * 24);overflow:hidden}
-pre#grid .d{color:var(--pd);text-shadow:none}
-pre#grid .b{color:var(--pb);text-shadow:0 0 9px rgba(255,223,138,.75)}
-pre#grid .i{background:var(--p);color:#060402;text-shadow:none}
-#overlay{position:absolute;left:10px;top:2px;right:10px;bottom:0}
-#overlay button{position:absolute;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left}
-#overlay button:disabled{cursor:not-allowed}
-#overlay button:hover{outline:1px dashed var(--pd);outline-offset:-1px;background:rgba(255,176,0,.07)}
-#overlay .em{position:absolute;left:6ch;top:calc(var(--lh) * -.12);font-size:12px;line-height:var(--lh);filter:sepia(1) saturate(.6) hue-rotate(-8deg)}
-#overlay button:hover .em{filter:none}
-.hint{padding:2px 10px 0;color:var(--pd)}
-.frow{display:flex;align-items:baseline;flex-wrap:wrap;white-space:pre-wrap;padding:2px 10px}
-.f{border:0;background:rgba(255,176,0,.08);color:var(--p);font:inherit;padding:0 2px;outline:none;caret-color:var(--pb);text-shadow:inherit}
-.f:focus{background:rgba(255,176,0,.16);box-shadow:0 1px 0 var(--p)}
-.fname{width:34ch}.fport{width:7ch}
-input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none}
-input[type=number]{-moz-appearance:textfield;appearance:textfield}
-.emoji-input{width:4ch;text-align:center}
-select.f{appearance:none;-webkit-appearance:none;border-radius:0}
-select.f option{background:#0a0703;color:var(--p)}
-.presets button{border:0;background:transparent;font:inherit;font-size:13px;cursor:pointer;padding:0 1px;filter:sepia(1) saturate(.5) hue-rotate(-8deg)}
-.presets button:hover{filter:none;text-shadow:0 0 8px var(--p)}
-.chk{cursor:pointer}
-.chk input{position:absolute;opacity:0;pointer-events:none}
-.chk .mark:before{content:"[ ]";letter-spacing:0}
-.chk input:checked+.mark:before{content:"[X]";color:var(--pb)}
-.chk:hover .mark:before{color:var(--pb)}
-.commit{border:0;background:transparent;color:var(--p);font:inherit;cursor:pointer;padding:0;text-shadow:inherit}
-.commit:hover,.commit:focus{background:var(--p);color:#060402;text-shadow:none;outline:none}
-.note{padding:2px 10px;color:var(--pd);white-space:pre-wrap}
-#ticker{padding:0 10px;color:var(--pd);overflow:hidden;max-height:calc(var(--lh) * 3)}
-#ticker div:first-child{color:var(--p)}
-#status{padding:2px 10px;white-space:pre-wrap}
-.cur{display:inline-block;width:1ch;background:var(--p);animation:blink .9s steps(1) infinite}
-@keyframes blink{0%,55%{opacity:1}56%,100%{opacity:0}}
-@keyframes flicker{0%,100%{opacity:1}91.8%{opacity:1}92%{opacity:.82}92.4%{opacity:.97}95%{opacity:.97}95.2%{opacity:.88}95.4%{opacity:1}}
-@media(max-width:900px){body{font-size:11px;--lh:14px}}
-@media(max-width:640px){body{font-size:8.5px;--lh:11px;padding:10px 2px}.fname{width:24ch}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important}}
-</style>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>传输设置 · ClipIt</title>
+  <style>__STYLE__</style>
 </head>
 <body>
-<div class="screen">
-  <div class="bar"><span>▌CLIP-IT TERMINAL ▪ SIGNAL RACK</span><span>80×24 PHOSPHOR ▪ LAN:<span class="blink">ACTIVE</span></span></div>
-  <div class="rule"><b>─┤ SIGNAL MAP ├</b><i>────────────────────────────────────────────────────────────────────────────────────</i><span class="tail" id="count">SCANNING…</span><b>─</b></div>
-  <div class="maprel">
-    <pre id="grid" aria-label="局域网设备字符拓扑"></pre>
-    <div id="overlay"></div>
+<main>
+  __BRAND__
+  <div class="intro">
+    <h1>传输设置</h1>
+    <div id="service" role="status"><span>正在检查本机服务…</span><code></code></div>
   </div>
-  <div class="hint">&gt; 点击节点建立/断开链路 ── 节点将溶解为字符流写入核心；NO CLOUD // LOCAL ONLY</div>
-  <div class="rule"><b>─┤ NODE CONFIG ├</b><i>────────────────────────────────────────────────────────────────────────────────────</i><b>─</b></div>
-  <form method="get" action="/save">
-    <input type="hidden" name="token" value="__TOKEN__">
-    <div class="frow">SYMBOL...: [<input class="f emoji-input" id="emojiInput" name="emoji" type="text" maxlength="24" value="__DEVICE_EMOJI__" aria-label="节点 Emoji" required>]&nbsp;&nbsp;<span class="presets">( <button type="button" data-emoji="📋">📋</button><button type="button" data-emoji="💻">💻</button><button type="button" data-emoji="🖥️">🖥️</button><button type="button" data-emoji="🍎">🍎</button><button type="button" data-emoji="🚀">🚀</button><button type="button" data-emoji="🐳">🐳</button><button type="button" data-emoji="🏠">🏠</button><button type="button" data-emoji="✨">✨</button> )</span></div>
-    <div class="frow">NAME.....: [<input class="f fname" name="name" type="text" maxlength="48" value="__DEVICE_NAME__" autocomplete="off" required>]</div>
-    <div class="frow">PORT.....: [<input class="f fport" name="port" type="number" min="1" max="65535" value="__PORT__" required>]&nbsp;&nbsp;POLICY...: &lt;<select class="f" name="policy"><option value="confirm"__CONFIRM_SELECTED__>未知设备需要确认</option><option value="trusted-only"__TRUSTED_SELECTED__>仅可信设备</option><option value="accept-all"__ALL_SELECTED__>接受所有设备</option></select>&gt;</div>
-    <div class="frow"><label class="chk"><input name="clipboard" type="checkbox" value="on"__CLIPBOARD_CHECKED__><span class="mark"></span> CLIPBOARD_SYNC · 自动同步文本、截图以及复制的文件和目录</label></div>
-    <div class="frow"><button class="commit" type="submit">[ COMMIT CONFIGURATION ]</button></div>
-    <div class="note">NOTE: 链路关系保存 7 天，离线后再次上线自动恢复。文件类型不受限制；符号链接和特殊设备文件除外。</div>
-  </form>
-  <div class="rule"><b>─┤ LOG ├</b><i>────────────────────────────────────────────────────────────────────────────────────</i><b>─</b></div>
-  <div id="ticker"></div>
-  <div id="status">&gt; READY<span class="cur">&nbsp;</span></div>
-</div>
-<script>
-const token="__TOKEN__",gridEl=document.getElementById("grid"),overlay=document.getElementById("overlay"),count=document.getElementById("count"),ticker=document.getElementById("ticker"),statusEl=document.getElementById("status"),emojiInput=document.getElementById("emojiInput");
-const W=80,H=24,CX=40,CY=11,NODE_W=17,NODE_H=4,CORE_W=21,CORE_H=5;
-const SKIP="\0",GLYPHS="▓▒░#%@*+=◆",reduceMotion=matchMedia("(prefers-reduced-motion: reduce)").matches;
-const buttons=new Map();
-let snapshot=null,transitioning=false,phase=0,anim=null;
-function hash(value){let h=2166136261;for(const c of value){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return h>>>0}
-function delay(ms){return new Promise(resolve=>setTimeout(resolve,ms))}
-function stamp(){return new Date().toTimeString().slice(0,8)}
-function wide(ch){const c=ch.codePointAt(0);return c>=0x1100&&(c<=0x115F||(c>=0x2E80&&c<=0xA4CF)||(c>=0xAC00&&c<=0xD7A3)||(c>=0xF900&&c<=0xFAFF)||(c>=0xFE30&&c<=0xFE4F)||(c>=0xFF00&&c<=0xFF60)||(c>=0xFFE0&&c<=0xFFE6)||c>=0x1F000)}
-function displayWidth(text){let w=0;for(const ch of text)w+=wide(ch)?2:1;return w}
-function truncate(text,max){let w=0,out="";for(const ch of text){const cw=wide(ch)?2:1;if(w+cw>max)return out+"…";w+=cw;out+=ch}return out}
-function blank(){const ch=[],cl=[];for(let y=0;y<H;y++){ch.push(Array(W).fill(" "));cl.push(Array(W).fill(""))}return{ch,cl}}
-function put(g,x,y,text,c=""){if(y<0||y>=H)return;let col=Math.round(x);for(const chr of text){if(col>=W)break;const cw=wide(chr)?2:1;if(col>=0){g.ch[y][col]=chr;g.cl[y][col]=c;if(cw===2&&col+1<W){g.ch[y][col+1]=SKIP;g.cl[y][col+1]=c}}col+=cw}}
-function box(g,x,y,w,h,double,c,title){const t=double?"╔╗╚╝═║":"┌┐└┘─│";for(let i=1;i<w-1;i++){put(g,x+i,y,t[4],c);put(g,x+i,y+h-1,t[4],c)}for(let j=1;j<h-1;j++){put(g,x,y+j,t[5],c);put(g,x+w-1,y+j,t[5],c);for(let i=1;i<w-1;i++)put(g,x+i,y+j," ",c)}put(g,x,y,t[0],c);put(g,x+w-1,y,t[1],c);put(g,x,y+h-1,t[2],c);put(g,x+w-1,y+h-1,t[3],c);if(title)put(g,x+2,y,`┤${title}├`,c)}
-function linePath(x0,y0,x1,y1){const cells=[];const dx=Math.abs(x1-x0),dy=Math.abs(y1-y0),sx=x0<x1?1:-1,sy=y0<y1?1:-1;let err=dx-dy,x=x0,y=y0;while(!(x===x1&&y===y1)){const e2=2*err;let movedX=false,movedY=false;if(e2>-dy){err-=dy;x+=sx;movedX=true}if(e2<dx){err+=dx;y+=sy;movedY=true}const glyph=movedX&&movedY?(sx*sy>0?"╲":"╱"):movedX?"─":"│";cells.push({x,y,glyph})}return cells}
-function overlaps(a,b){return a.x<b.x+b.w+2&&b.x<a.x+a.w+2&&a.y<b.y+b.h+1&&b.y<a.y+a.h+1}
-function layoutNodes(devices){const placed=[coreRect()],rects=new Map();devices.forEach((device,index)=>{let chosen=null;for(let attempt=0;attempt<36;attempt++){const angle=((hash(device.id)%360)+index*53+attempt*29)*Math.PI/180,spread=1+Math.floor(attempt/12)*.2,rx=(device.connected?22:29)*spread,ry=(device.connected?7:9.5)*spread;let x=Math.round(CX+Math.cos(angle)*rx-NODE_W/2),y=Math.round(CY+Math.sin(angle)*ry-NODE_H/2);x=Math.max(0,Math.min(W-NODE_W,x));y=Math.max(0,Math.min(H-NODE_H,y));const rect={x,y,w:NODE_W,h:NODE_H};if(!placed.some(other=>overlaps(rect,other))){chosen=rect;break}chosen=rect}placed.push(chosen);rects.set(device.id,chosen)});return rects}
-function center(rect){return{x:rect.x+Math.floor(rect.w/2),y:rect.y+Math.floor(rect.h/2)}}
-function coreRect(){return{x:CX-Math.floor(CORE_W/2),y:CY-Math.floor(CORE_H/2),w:CORE_W,h:CORE_H}}
-function scramble(g,rect,c){for(let j=0;j<rect.h;j++)for(let i=0;i<rect.w;i++){if(Math.random()<.72)put(g,rect.x+i,rect.y+j,GLYPHS[Math.floor(Math.random()*GLYPHS.length)],c)}}
-function renderGrid(){const g=blank();const core=coreRect(),corePoint=center(core);const rects=snapshot?layoutNodes(snapshot.devices):new Map();if(snapshot){
-snapshot.devices.forEach(device=>{const isAnim=anim&&anim.id===device.id;if(!device.connected&&!isAnim)return;if(!device.connected&&isAnim&&anim.kind!=="connect")return;const rect=rects.get(device.id),point=center(rect),path=linePath(point.x,point.y,corePoint.x,corePoint.y);if(device.connected&&!isAnim){path.forEach((cell,i)=>{const hot=(i+phase)%5===0;put(g,cell.x,cell.y,hot?"▪":"·",hot?"b":"d")})}else if(isAnim&&anim.stage==="stream"){const route=anim.kind==="connect"?path:path.slice().reverse();route.forEach((cell,i)=>put(g,cell.x,cell.y,"·","d"));for(let k=0;k<3;k++){const head=Math.floor((anim.frame/anim.streamFrames)*route.length)-k*2;if(head>=0&&head<route.length)put(g,route[head].x,route[head].y,"▓","b")}}})}
-const coreFlash=anim&&anim.stage==="stream"&&anim.frame>anim.streamFrames-4;box(g,core.x,core.y,core.w,core.h,true,coreFlash?"i":"","CORE");if(snapshot){put(g,core.x+2,core.y+1,truncate(snapshot.local.name,CORE_W-4),coreFlash?"i":"b");put(g,core.x+2,core.y+2,truncate(`PORT_${snapshot.local.port}`,CORE_W-4),coreFlash?"i":"d");put(g,core.x+2,core.y+3,truncate(snapshot.local.emoji,CORE_W-4),coreFlash?"i":"")}
-if(snapshot){snapshot.devices.forEach((device,index)=>{const rect=rects.get(device.id);if(anim&&anim.id===device.id&&anim.stage!=="done"){scramble(g,rect,"b");return}const cls=device.connected?"b":device.online?"":"d";box(g,rect.x,rect.y,rect.w,rect.h,false,cls,String(index+1).padStart(2,"0"));put(g,rect.x+2,rect.y+1,truncate(device.name,rect.w-4),cls);put(g,rect.x+2,rect.y+2,truncate(device.connected?"LINKED":device.online?device.address:"NO_CARRIER",rect.w-4),device.connected?"b":"d")});if(!snapshot.devices.length){put(g,CX-9,CY+6,phase%8<5?"[ NO CARRIER ]":"","d");put(g,CX-13,CY+7,"WAITING FOR NEARBY SIGNALS","d")}}
-if(!reduceMotion&&Math.random()<.07){const y=Math.floor(Math.random()*H),x=Math.floor(Math.random()*(W-8));for(let i=0;i<3+Math.floor(Math.random()*5);i++)put(g,x+i,y,GLYPHS[Math.floor(Math.random()*GLYPHS.length)],"d")}
-let html="";for(let y=0;y<H;y++){let row="",run="",runCls=null;const flush=()=>{if(run==="")return;const escaped=run.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");row+=runCls?`<span class="${runCls}">${escaped}</span>`:escaped;run=""};for(let x=0;x<W;x++){const chr=g.ch[y][x];if(chr===SKIP)continue;const cls=g.cl[y][x];if(cls!==runCls){flush();runCls=cls}run+=chr}flush();html+=row+"\n"}
-gridEl.innerHTML=html;layoutOverlay(rects)}
-function layoutOverlay(rects){const seen=new Set();if(snapshot)snapshot.devices.forEach(device=>{seen.add(device.id);let el=buttons.get(device.id);if(!el){el=document.createElement("button");el.type="button";el.innerHTML='<span class="em"></span>';el.addEventListener("click",()=>{const current=snapshot&&snapshot.devices.find(x=>x.id===el.dataset.id);if(current)toggleLink(current)});overlay.appendChild(el);buttons.set(device.id,el)}el.dataset.id=device.id;const rect=rects.get(device.id);el.style.left=`${rect.x}ch`;el.style.top=`calc(var(--lh) * ${rect.y})`;el.style.width=`${rect.w}ch`;el.style.height=`calc(var(--lh) * ${rect.h})`;el.disabled=!device.online;el.title=device.connected?`断开 ${device.name}`:`连接 ${device.name}`;el.querySelector(".em").textContent=device.emoji});for(const[id,el]of buttons){if(!seen.has(id)){el.remove();buttons.delete(id)}}}
-function pushLog(message){const line=document.createElement("div");line.textContent=`> ${message}`;ticker.prepend(line);while(ticker.children.length>3)ticker.lastChild.remove()}
-function note(message){statusEl.innerHTML="";statusEl.append(`> ${message}`);const cur=document.createElement("span");cur.className="cur";cur.innerHTML="&nbsp;";statusEl.append(cur)}
-async function action(kind,id){const response=await fetch(`/api/${kind}?token=${token}&id=${id}`,{cache:"no-store"});const data=await response.json();if(!response.ok)throw new Error(data.message||"操作失败");note(data.message);return data}
-function transmitAscii(){return new Promise(resolve=>{anim.done=resolve})}
-async function toggleLink(device){if(transitioning||!device.online)return;transitioning=true;const kind=device.connected?"disconnect":"connect";pushLog(`${stamp()} ${kind==="connect"?"LINK_REQ":"UNLINK_REQ"} :: ${device.name}`);note(kind==="connect"?`TRANSMITTING ${device.name} → CORE`:`RELEASING ${device.name}`);anim={id:device.id,kind,stage:reduceMotion?"stream":"dissolve",frame:0,dissolveFrames:5,streamFrames:reduceMotion?1:12};const request=delay(280).then(()=>action(kind,device.id));try{await Promise.all([transmitAscii(),request]);await refresh();pushLog(`${stamp()} ${kind==="connect"?"LINK_ESTABLISHED":"LINK_DROPPED"} :: ${device.name}`)}catch(error){note(error.message);pushLog(`${stamp()} LINK_FAULT :: ${error.message}`);await refresh()}finally{anim=null;transitioning=false;renderGrid()}}
-function tick(){phase++;if(anim&&anim.stage!=="done"){anim.frame++;if(anim.stage==="dissolve"&&anim.frame>anim.dissolveFrames){anim.stage="stream";anim.frame=0}else if(anim.stage==="stream"&&anim.frame>anim.streamFrames){anim.stage="done";if(anim.done)anim.done()}}renderGrid()}
-async function refresh(){try{const response=await fetch(`/api/devices?token=${token}`,{cache:"no-store"});snapshot=await response.json();let online=0,linked=0;snapshot.devices.forEach(device=>{if(device.online)online++;if(device.connected)linked++});count.textContent=`ONLINE_${String(online).padStart(2,"0")} LINK_${String(linked).padStart(2,"0")}`}catch(error){count.textContent="SIGNAL_INTERRUPTED"}}
-document.querySelectorAll(".presets button").forEach(button=>button.addEventListener("click",()=>{emojiInput.value=button.dataset.emoji;emojiInput.focus()}));
-const ambient=["CARRIER_OK","BUS_IDLE","SCAN_SWEEP","CRC_PASS","NOISE_FLOOR -61dB","SYNC_LOCK"];
-setInterval(()=>{if(document.hidden)return;pushLog(`${stamp()} 0x${Math.floor(Math.random()*65536).toString(16).padStart(4,"0").toUpperCase()} :: ${ambient[Math.floor(Math.random()*ambient.length)]}`)},5600);
-pushLog(`${stamp()} RACK_ONLINE :: 80x24 PHOSPHOR MODE`);
-refresh();setInterval(()=>{if(!transitioning)refresh()},1400);setInterval(tick,120);
-</script>
-</body>
-</html>
+  <div class="columns">
+    __DEVICES__
+    <section>
+      <div class="heading"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>本机设置</h2></div>
+      <form id="settings">
+        <div class="pair">
+          <div><label for="emoji">图标</label><input id="emoji" name="emoji" required maxlength="12" value="__DEVICE_EMOJI__"></div>
+          <div><label for="name">设备名称</label><input id="name" name="name" required maxlength="48" value="__DEVICE_NAME__"></div>
+        </div>
+        <div class="presets" aria-label="常用图标"></div>
+        <div class="field"><label for="port">文件传输端口</label><input id="port" type="number" name="port" min="1" max="65535" value="__PORT__" required></div>
+        <div class="field"><label for="policy">接收策略</label>
+          <select id="policy" name="policy">
+            <option value="confirm"__CONFIRM_SELECTED__>未知设备需确认（推荐）</option>
+            <option value="trusted-only"__TRUSTED_SELECTED__>仅接收可信设备的文件</option>
+            <option value="accept-all"__ALL_SELECTED__>自动接收所有设备的文件</option>
+          </select>
+          <p id="policyHint"></p>
+        </div>
+        <label class="toggle"><input name="clipboard" type="checkbox" role="switch"__CLIPBOARD_CHECKED__>
+          <span>复制文件时自动发送<small>仅与已配对且开启此选项的电脑同步文件和文件夹。右键发送无需配对。</small></span>
+        </label>
+        <p id="restartHint" hidden role="status">端口或自动发送开关变更后，托盘会重启文件服务。请等传输结束再保存。</p>
+        <button id="save" class="primary" type="submit">保存设置</button>
+        <p class="status" id="saved" role="status"></p>
+      </form>
+    </section>
+  </div>
+  <footer>文件直接在设备间传输，内容未加密。请仅在可信局域网内使用。</footer>
+</main>
+<script>__SCRIPT__</script>
+</body></html>

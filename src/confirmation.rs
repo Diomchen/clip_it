@@ -1,16 +1,17 @@
-use std::{net::SocketAddr, time::Duration};
+use std::net::SocketAddr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
-    time,
 };
 use uuid::Uuid;
 
-use crate::protocol::SenderIdentity;
-
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+use crate::{
+    panel::{BRAND, STYLE, html_escape, open_browser, query_value, read_request},
+    phone::format_bytes,
+    protocol::SenderIdentity,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -28,6 +29,30 @@ pub struct IncomingSummary<'a> {
 }
 
 pub async fn prompt(summary: IncomingSummary<'_>) -> Result<Decision> {
+    ask(
+        |token| confirmation_page(&summary, token),
+        "已允许此次传输，文件接收完成前请保持 ClipIt 运行。",
+        true,
+    )
+    .await
+}
+
+pub async fn pair(sender: &SenderIdentity, peer: SocketAddr) -> Result<bool> {
+    let decision = ask(|token| {
+        let content = format!(r#"<h1>允许设备配对？</h1><p>来自 {} · {}</p><code>{}</code>
+            <p>开启复制文件同步时，你复制的文件和文件夹会自动发送给这台设备。只与自己的设备配对。</p>
+            <div class="actions">{}{}</div>"#, html_escape(&sender.name),peer.ip(),sender.id,
+            decision_form(token,"once","允许配对","primary"),decision_form(token,"reject","拒绝","danger"));
+        page("设备配对",&content)
+    },"已同意配对。可在设置中断开连接。", false).await?;
+    Ok(decision == Decision::AcceptOnce)
+}
+
+async fn ask(
+    render: impl Fn(&str) -> String,
+    accepted: &str,
+    allow_trust: bool,
+) -> Result<Decision> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("启动接收确认页失败")?;
@@ -40,9 +65,8 @@ pub async fn prompt(summary: IncomingSummary<'_>) -> Result<Decision> {
         if !peer.ip().is_loopback() {
             continue;
         }
-        let request = match time::timeout(REQUEST_TIMEOUT, read_request(&mut stream)).await {
-            Ok(Ok(request)) => request,
-            _ => continue,
+        let Ok(request) = read_request(&mut stream).await else {
+            continue;
         };
         let first_line = request.lines().next().unwrap_or_default();
         let mut request_parts = first_line.split_whitespace();
@@ -57,7 +81,7 @@ pub async fn prompt(summary: IncomingSummary<'_>) -> Result<Decision> {
         if method == "POST" && target.starts_with("/decision?") {
             let decision = match query_value(target, "choice") {
                 Some("once") => Decision::AcceptOnce,
-                Some("always") => Decision::TrustAndAccept,
+                Some("always") if allow_trust => Decision::TrustAndAccept,
                 Some("reject") => Decision::Reject,
                 _ => {
                     respond(&mut stream, 400, "Bad request").await?;
@@ -65,15 +89,15 @@ pub async fn prompt(summary: IncomingSummary<'_>) -> Result<Decision> {
                 }
             };
             let message = if decision == Decision::Reject {
-                "已拒绝此次传输，可以关闭本页面。"
+                "已拒绝请求，可以关闭本页。"
             } else {
-                "已允许此次传输，文件接收完成前请保持 ClipIt 运行。"
+                accepted
             };
             respond(&mut stream, 200, &page("接收确认", message)).await?;
             return Ok(decision);
         }
 
-        respond(&mut stream, 200, &confirmation_page(&summary, &token)).await?;
+        let _ = respond(&mut stream, 200, &render(&token)).await;
     }
 }
 
@@ -116,32 +140,8 @@ fn decision_form(token: &str, choice: &str, label: &str, class: &str) -> String 
 
 fn page(title: &str, content: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{title} - ClipIt</title><style>body{{font:16px system-ui;background:#f4f6f8;color:#17202a;max-width:620px;margin:8vh auto;padding:24px}}h1{{font-size:28px}}dl{{display:grid;grid-template-columns:90px 1fr;gap:8px 16px;background:white;padding:20px;border-radius:12px}}dt{{color:#667085}}dd{{margin:0;overflow-wrap:anywhere}}ul{{background:white;padding:18px 18px 18px 38px;border-radius:12px}}.actions{{display:flex;gap:10px;flex-wrap:wrap}}form{{margin:0}}button{{border:0;border-radius:9px;padding:12px 16px;font:inherit;cursor:pointer}}.primary{{background:#2563eb;color:white}}.secondary{{background:#dbeafe;color:#1e3a8a}}.danger{{background:#fee2e2;color:#991b1b}}.notice{{color:#667085;font-size:13px}}code{{font-size:13px}}</style><body>{content}</body></html>"
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · ClipIt</title><style>{STYLE}</style><body><main class="compact">{BRAND}<section>{content}</section></main></body></html>"#
     )
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-async fn read_request(stream: &mut TcpStream) -> Result<String> {
-    let mut data = vec![0_u8; 8192];
-    let length = stream.read(&mut data).await?;
-    if length == data.len() {
-        bail!("确认请求过大");
-    }
-    Ok(String::from_utf8_lossy(&data[..length]).into_owned())
 }
 
 async fn respond(stream: &mut TcpStream, status: u16, body: &str) -> Result<()> {
@@ -156,51 +156,6 @@ async fn respond(stream: &mut TcpStream, status: u16, body: &str) -> Result<()> 
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
-    Ok(())
-}
-
-fn query_value<'a>(target: &'a str, key: &str) -> Option<&'a str> {
-    target.split_once('?')?.1.split('&').find_map(|part| {
-        part.split_once('=')
-            .filter(|(name, _)| *name == key)
-            .map(|(_, value)| value)
-    })
-}
-
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-#[cfg(target_os = "windows")]
-fn open_browser(url: &str) -> Result<()> {
-    std::process::Command::new("rundll32")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(url)
-        .spawn()
-        .context("打开接收确认页失败")?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn open_browser(url: &str) -> Result<()> {
-    std::process::Command::new("open")
-        .arg(url)
-        .spawn()
-        .context("打开接收确认页失败")?;
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn open_browser(url: &str) -> Result<()> {
-    std::process::Command::new("xdg-open")
-        .arg(url)
-        .spawn()
-        .context("打开接收确认页失败")?;
     Ok(())
 }
 

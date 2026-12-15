@@ -1,0 +1,25 @@
+<section aria-labelledby="nearby">
+  <div class="heading">
+    <h2 id="nearby"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="20" r="1"/></svg>附近设备</h2>
+    <span class="count" id="count">正在查找…</span>
+  </div>
+  <div id="devices"></div>
+  <div id="empty">
+    <svg aria-hidden="true" viewBox="0 0 200 86">
+      <rect x="9" y="17" width="64" height="43" rx="5"/><path d="M9 50h64M41 60v9m-14 0h28"/>
+      <rect x="134" y="26" width="54" height="36" rx="4"/><path d="M127 62h68l-4 6h-60z"/>
+      <g stroke="#ffbf51"><path stroke-dasharray="2 5" d="M83 38h38m-37 10h38"/><path d="m116 33 6 5-6 5M89 43l-6 5 6 5"/></g>
+    </svg>
+    <strong>正在查找附近的电脑</strong>
+    <p>请让两台电脑连接同一局域网，并在对方电脑上打开 ClipIt。</p>
+  </div>
+  <details id="manual">
+    <summary>按 IP 地址查找</summary>
+    <form class="lookup" id="lookup">
+      <input id="address" aria-label="对方的 IPv4 地址和端口" placeholder="192.168.1.20:42490" required autocomplete="off" inputmode="decimal" maxlength="21">
+      <button type="submit">查找</button>
+    </form>
+    <small>在对方的设置页查看本机地址。默认端口为 42490。</small>
+  </details>
+  <p class="status" id="status" role="status"></p>
+</section>

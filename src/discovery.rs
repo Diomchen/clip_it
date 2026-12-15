@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::{Duration, Instant},
 };
 
@@ -10,8 +10,11 @@ use tokio::{net::UdpSocket, time};
 use uuid::Uuid;
 
 use crate::{
-    config::{Identity, PairedDevices},
-    protocol::{Announcement, DISCOVERY_GROUP, DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION},
+    config::{AppConfig, Identity, PairedDevices},
+    protocol::{
+        Announcement, DISCOVERY_GROUP, DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION, Pong,
+    },
+    transfer::probe,
 };
 
 #[derive(Clone, Debug)]
@@ -20,23 +23,55 @@ pub struct Peer {
     pub name: String,
     pub emoji: String,
     pub addr: SocketAddr,
-    pub connected_devices: Vec<Uuid>,
+    pub paired: bool,
+    pub legacy: bool,
+    pub clipboard_sync: bool,
 }
 
+impl Peer {
+    fn verified(mut self, pong: Pong, advertised: bool) -> Option<Self> {
+        if !pong.receiver_id.map_or(advertised, |id| id == self.id) {
+            return None;
+        }
+        if let Some(name) = pong.name {
+            self.name = name;
+        }
+        if let Some(emoji) = pong.emoji {
+            self.emoji = emoji;
+        }
+        // Old v4 pongs only confirm manual transfer support. A broadcast
+        // is not consent to receive automatically copied files.
+        self.legacy = pong.receiver_id.is_none();
+        self.paired = !self.legacy && pong.paired == Some(true);
+        self.clipboard_sync = !self.legacy && pong.clipboard_sync == Some(true);
+        Some(self)
+    }
+}
+
+#[derive(Clone)]
 pub struct Discovery {
     identity: Identity,
     paired_devices: PairedDevices,
 }
 
 impl Discovery {
-    pub fn new(identity: Identity, paired_devices: PairedDevices) -> Result<Self> {
-        Ok(Self {
-            identity,
-            paired_devices,
-        })
+    pub fn new(config: &AppConfig) -> Self {
+        Self {
+            identity: config.identity.clone(),
+            paired_devices: config.paired_devices.clone(),
+        }
     }
 
-    pub async fn run_announcer(self) -> Result<()> {
+    pub async fn run_announcer(&self) {
+        loop {
+            if let Err(error) = self.announce().await {
+                eprintln!("设备发现暂不可用，稍后重新创建广播套接字: {error:#}");
+                time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+
+    async fn announce(&self) -> Result<()> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .await
             .context("绑定发现广播套接字失败")?;
@@ -64,22 +99,112 @@ impl Discovery {
             })?;
             let multicast = socket.send_to(&payload, multicast_target).await;
             let broadcast = socket.send_to(&payload, broadcast_target).await;
-            match (multicast, broadcast) {
-                (Err(multicast), Err(broadcast)) => {
-                    eprintln!("发送设备发现广播失败，将重试: 组播: {multicast}; 广播: {broadcast}");
-                    time::sleep(Duration::from_secs(5)).await;
-                }
-                _ => time::sleep(Duration::from_secs(1)).await,
+            if let (Err(multicast), Err(broadcast)) = (multicast, broadcast) {
+                anyhow::bail!("组播: {multicast}; 广播: {broadcast}");
             }
+            time::sleep(Duration::from_secs(1)).await;
         }
     }
 
-    pub async fn listen(duration: Duration) -> Result<Vec<Peer>> {
+    /// A broadcast is a hint, not evidence that the file port is usable. Try
+    /// all advertised interfaces and any saved address concurrently. A cached
+    /// address alone is never sufficient: DHCP may have reassigned it.
+    pub async fn peers(&self, duration: Duration) -> Result<Vec<Peer>> {
+        self.scan(duration, false).await
+    }
+
+    // Refresh addresses even when no panel is open and nothing is being copied.
+    // Never extend the lease of a missing or one-sided link.
+    pub async fn maintain_pairs(&self) {
+        loop {
+            if let Err(error) = self.scan(Duration::from_millis(1400), true).await {
+                eprintln!("刷新配对设备失败: {error:#}");
+            }
+            time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    async fn scan(&self, duration: Duration, only_paired: bool) -> Result<Vec<Peer>> {
+        let paired = self.paired_devices.list()?;
+        if only_paired && paired.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut candidates = if duration.is_zero() || crate::config::loopback_only() {
+            Vec::new()
+        } else {
+            match Self::listen(duration).await {
+                Ok(peers) => peers,
+                Err(error) if paired.iter().any(|d| d.addr.is_some()) => {
+                    eprintln!("局域网发现失败，检查已保存的地址: {error:#}");
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let live_count = candidates.len();
+        for device in &paired {
+            if let Some(addr) = device.addr
+                && !candidates
+                    .iter()
+                    .any(|p| p.id == device.id && p.addr == addr)
+            {
+                candidates.push(Peer {
+                    id: device.id,
+                    name: device.name.clone(),
+                    emoji: device.emoji.clone(),
+                    addr,
+                    paired: false,
+                    legacy: false,
+                    clipboard_sync: false,
+                });
+            }
+        }
+        let mut checks = tokio::task::JoinSet::new();
+        for (index, peer) in candidates.into_iter().enumerate() {
+            if peer.id == self.identity.id
+                || peer.id.is_nil()
+                || peer.addr.port() == 0
+                || (only_paired && !paired.iter().any(|d| d.id == peer.id))
+                || (crate::config::loopback_only() && !peer.addr.ip().is_loopback())
+            {
+                continue;
+            }
+            let sender = self.identity.clone();
+            checks.spawn(async move {
+                let pong = probe(peer.addr, &sender).await.ok()?;
+                let advertised = index < live_count;
+                Some((peer.verified(pong, advertised)?, advertised))
+            });
+        }
+        let mut reachable = HashMap::new();
+        while let Some(result) = checks.join_next().await {
+            if let Ok(Some((peer, advertised))) = result {
+                if advertised {
+                    reachable.insert(peer.id, peer);
+                } else {
+                    reachable.entry(peer.id).or_insert(peer);
+                }
+            }
+        }
+        let mut peers: Vec<_> = reachable.into_values().collect();
+        for peer in &peers {
+            if peer.paired
+                && paired.iter().any(|d| d.id == peer.id)
+                && let Err(error) = self.paired_devices.remember_address(peer.id, peer.addr)
+            {
+                eprintln!("保存已验证设备地址失败: {error:#}");
+            }
+        }
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(peers)
+    }
+
+    async fn listen(duration: Duration) -> Result<Vec<Peer>> {
         let group: Ipv4Addr = DISCOVERY_GROUP.parse()?;
         let socket = multicast_listener(group)?;
         let mut buffer = [0_u8; 2048];
         let deadline = Instant::now() + duration;
-        let mut peers = HashMap::<Uuid, Peer>::new();
+        let mut peers = HashMap::new();
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -96,21 +221,24 @@ impl Discovery {
             if announcement.magic != DISCOVERY_MAGIC || announcement.version != PROTOCOL_VERSION {
                 continue;
             }
+            if peers.len() >= 128 {
+                break;
+            }
             peers.insert(
-                announcement.id,
+                (announcement.id, source.ip()),
                 Peer {
                     id: announcement.id,
                     name: announcement.name,
                     emoji: announcement.emoji,
                     addr: SocketAddr::new(source.ip(), announcement.transfer_port),
-                    connected_devices: announcement.connected_devices,
+                    paired: false,
+                    legacy: false,
+                    clipboard_sync: false,
                 },
             );
         }
 
-        let mut peers: Vec<_> = peers.into_values().collect();
-        peers.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(peers)
+        Ok(peers.into_values().collect())
     }
 }
 
@@ -128,10 +256,173 @@ fn multicast_listener(group: Ipv4Addr) -> Result<UdpSocket> {
     UdpSocket::from_std(std_socket).context("创建异步发现套接字失败")
 }
 
-#[allow(dead_code)]
-fn _ipv4_only(ip: IpAddr) -> Option<Ipv4Addr> {
-    match ip {
-        IpAddr::V4(ip) => Some(ip),
-        IpAddr::V6(_) => None,
+/// Shared by the settings and picker processes. Only keep a device online
+/// while there is recent evidence its receiver is responding.
+#[derive(Clone)]
+pub struct Nearby {
+    state: std::sync::Arc<std::sync::Mutex<NearbyState>>,
+    discovery: Discovery,
+}
+
+#[derive(Default)]
+struct NearbyState {
+    seen: HashMap<Uuid, (Peer, Instant)>,
+    direct: Option<SocketAddr>,
+}
+
+const ONLINE_WINDOW: Duration = Duration::from_secs(5);
+
+impl Nearby {
+    pub fn start(config: &AppConfig) -> Self {
+        let nearby = Self {
+            state: Default::default(),
+            discovery: Discovery::new(config),
+        };
+        let state = nearby.clone();
+        tokio::spawn(async move {
+            let discovery = &state.discovery;
+            loop {
+                let mut peers = match discovery.peers(Duration::from_millis(1250)).await {
+                    Ok(peers) => peers,
+                    Err(error) => {
+                        eprintln!("设备发现失败: {error:#}");
+                        time::sleep(Duration::from_secs(1)).await;
+                        Vec::new()
+                    }
+                };
+                let direct = state.lock().direct;
+                if let Some(addr) = direct
+                    && !peers.iter().any(|p| p.addr == addr)
+                    && let Ok(peer) = direct_peer(addr, &discovery.identity).await
+                {
+                    peers.push(peer);
+                }
+                {
+                    let mut state = state.lock();
+                    for peer in peers {
+                        state.seen.insert(peer.id, (peer, Instant::now()));
+                    }
+                    state
+                        .seen
+                        .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(20));
+                }
+                let delay = if crate::config::loopback_only() {
+                    1000
+                } else {
+                    100
+                };
+                time::sleep(Duration::from_millis(delay)).await;
+            }
+        });
+        nearby
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, NearbyState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn devices(&self) -> Vec<(Peer, bool)> {
+        self.lock()
+            .seen
+            .values()
+            .map(|(peer, seen)| (peer.clone(), seen.elapsed() < ONLINE_WINDOW))
+            .collect()
+    }
+
+    pub fn confirm_link(&self, id: Uuid) {
+        if let Some((peer, _)) = self.lock().seen.get_mut(&id) {
+            peer.paired = true;
+        }
+    }
+
+    pub async fn online(&self, id: Uuid) -> Result<Peer> {
+        let peer = self
+            .lock()
+            .seen
+            .get(&id)
+            .filter(|(_, seen)| seen.elapsed() < ONLINE_WINDOW)
+            .map(|(peer, _)| peer.clone())
+            .context("设备已离线")?;
+        let pong = probe(peer.addr, &self.discovery.identity)
+            .await
+            .context("设备已离线或服务无响应")?;
+        let legacy = peer.legacy;
+        peer.verified(pong, legacy)
+            .context("设备地址已变化，请重新查找")
+    }
+
+    pub async fn locate(&self, address: &str) -> Result<String> {
+        let address = match address.parse::<Ipv4Addr>() {
+            Ok(ip) => SocketAddrV4::new(ip, crate::protocol::TRANSFER_PORT),
+            Err(_) => address
+                .parse::<SocketAddrV4>()
+                .context("请输入局域网 IPv4 地址，可附带端口")?,
+        };
+        let ip = address.ip();
+        if crate::config::loopback_only() && !ip.is_loopback() {
+            anyhow::bail!("当前只允许本机连接");
+        }
+        if address.port() == 0 || !(ip.is_private() || ip.is_link_local() || ip.is_loopback()) {
+            anyhow::bail!("请输入有效的局域网地址和端口");
+        }
+        let peer = direct_peer(address.into(), &self.discovery.identity).await?;
+        if peer.paired {
+            self.discovery
+                .paired_devices
+                .remember_address(peer.id, peer.addr)?;
+        }
+        let message = format!("已找到 {}", peer.name);
+        let mut state = self.lock();
+        state.direct = Some(peer.addr);
+        state.seen.insert(peer.id, (peer, Instant::now()));
+        Ok(message)
+    }
+}
+
+async fn direct_peer(addr: SocketAddr, identity: &Identity) -> Result<Peer> {
+    let pong = probe(addr, identity)
+        .await
+        .context("对方文件服务无响应，请检查地址和防火墙")?;
+    let id = pong
+        .receiver_id
+        .context("对方版本不支持按 IP 查找，请先更新")?;
+    if id == identity.id || id.is_nil() {
+        anyhow::bail!("请输入另一台设备的地址");
+    }
+    Ok(Peer {
+        id,
+        name: pong.name.unwrap_or_else(|| addr.to_string()),
+        emoji: pong
+            .emoji
+            .unwrap_or_else(crate::protocol::default_device_emoji),
+        addr,
+        legacy: false,
+        paired: pong.paired == Some(true),
+        clipboard_sync: pong.clipboard_sync == Some(true),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_pong_cannot_confirm_a_cache_entry_or_authorize_automatic_sends() {
+        let peer = Peer {
+            id: Uuid::new_v4(),
+            name: "Older device".to_owned(),
+            emoji: "📁".to_owned(),
+            addr: SocketAddr::from(([127, 0, 0, 1], 42490)),
+            paired: true,
+            legacy: false,
+            clipboard_sync: true,
+        };
+        let pong: Pong = serde_json::from_str(r#"{"ok":true,"message":"pong"}"#).unwrap();
+        assert!(peer.clone().verified(pong.clone(), false).is_none());
+        let advertised = peer.verified(pong, true).unwrap();
+        assert!(advertised.legacy);
+        assert!(!advertised.paired && !advertised.clipboard_sync);
     }
 }

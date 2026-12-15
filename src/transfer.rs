@@ -26,10 +26,9 @@ use crate::{
     },
     confirmation::{self, Decision, IncomingSummary},
     protocol::{
-        BenchmarkRequest, ChunkRange, ClipboardImage, ClipboardText, CompleteTransfer,
-        ConnectionUpdate, EntryKind, FileChunk, FileEntry, MAX_CLIPBOARD_IMAGE_BYTES,
-        MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_TEXT_BYTES, MAX_MANIFEST_BYTES, Manifest,
-        PROTOCOL_VERSION, Ping, Request, Response, SenderIdentity, TransferIntent,
+        BenchmarkRequest, ChunkRange, CompleteTransfer, ConnectionUpdate, EntryKind, FileChunk,
+        FileEntry, MAX_MANIFEST_BYTES, Manifest, PROTOCOL_VERSION, Ping, Pong, Request, Response,
+        SenderIdentity, TransferIntent,
     },
 };
 
@@ -53,7 +52,7 @@ pub struct BenchmarkReceipt {
 }
 
 #[derive(Clone, Default)]
-struct TransferRegistry {
+pub(crate) struct TransferRegistry {
     sessions: Arc<AsyncMutex<HashMap<Uuid, Arc<AsyncMutex<ReceiveSession>>>>>,
 }
 
@@ -68,6 +67,8 @@ struct ReceiveSession {
 
 #[derive(Clone)]
 struct DeviceStores {
+    identity: Identity,
+    clipboard_sync: bool,
     trusted: TrustedDevices,
     paired: PairedDevices,
 }
@@ -80,25 +81,29 @@ struct ResumeState {
 }
 
 pub async fn receive_loop(
+    listener: &TcpListener,
+    registry: &TransferRegistry,
     config: AppConfig,
     policy: ReceivePolicy,
     clipboard: ClipboardBridge,
 ) -> Result<()> {
-    fs::create_dir_all(&config.download_dir)
-        .await
-        .context("创建接收目录失败")?;
-    let listener = TcpListener::bind(config.listen_addr())
-        .await
-        .context("绑定文件传输端口失败")?;
     let download_dir = Arc::new(config.download_dir);
     let devices = DeviceStores {
+        identity: config.identity,
+        clipboard_sync: config.settings.clipboard_sync,
         trusted: config.trusted_devices,
         paired: config.paired_devices,
     };
-    let registry = TransferRegistry::default();
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("接收连接失败，将重试: {error}");
+                time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
         let download_dir = Arc::clone(&download_dir);
         let devices = devices.clone();
         let clipboard = clipboard.clone();
@@ -131,7 +136,9 @@ async fn receive_one(
     registry: &TransferRegistry,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
-    let request: Request = read_json(&mut stream).await?;
+    let request: Request = time::timeout(Duration::from_secs(10), read_json(&mut stream))
+        .await
+        .context("等待传输请求超时")??;
     match request {
         Request::FileTransfer(manifest) => {
             receive_files(
@@ -139,19 +146,13 @@ async fn receive_one(
                 peer,
                 download_dir,
                 policy,
-                &devices.trusted,
+                devices,
                 registry,
                 manifest,
             )
             .await
         }
-        Request::ClipboardText(message) => {
-            receive_clipboard_text(stream, peer, clipboard, message).await
-        }
-        Request::ClipboardImage(message) => {
-            receive_clipboard_image(stream, peer, clipboard, message).await
-        }
-        Request::Ping(message) => receive_ping(stream, message).await,
+        Request::Ping(message) => receive_ping(stream, devices, message).await,
         Request::Connection(message) => receive_connection(stream, &devices.paired, message).await,
         Request::FileChunk(chunk) => receive_file_chunk(stream, registry, chunk).await,
         Request::CompleteTransfer(message) => {
@@ -161,13 +162,65 @@ async fn receive_one(
     }
 }
 
-async fn receive_ping(mut stream: TcpStream, message: Ping) -> Result<()> {
+pub async fn local_ready(identity: &Identity, pid: Option<u32>) -> bool {
+    let target = SocketAddr::from(([127, 0, 0, 1], identity.transfer_port));
+    probe(target, identity).await.is_ok_and(|pong| {
+        pong.receiver_id == Some(identity.id) && pid.is_none_or(|id| pong.process_id == Some(id))
+    })
+}
+
+pub async fn probe(target: SocketAddr, sender: &Identity) -> Result<Pong> {
+    time::timeout(Duration::from_millis(900), async {
+        let mut stream = connect(target).await?;
+        write_json(
+            &mut stream,
+            &Request::Ping(Ping {
+                version: PROTOCOL_VERSION,
+                sender: sender_identity(sender),
+            }),
+        )
+        .await?;
+        let pong: Pong = read_json(&mut stream).await?;
+        if !pong.ok || pong.message != "pong" {
+            bail!("不是可用的 ClipIt 文件服务");
+        }
+        Ok(pong)
+    })
+    .await
+    .context("文件服务无响应")?
+}
+
+async fn receive_ping(mut stream: TcpStream, devices: &DeviceStores, message: Ping) -> Result<()> {
     if message.version != PROTOCOL_VERSION {
         send_response(&mut stream, false, "协议版本不兼容", 0, 0).await?;
         bail!("unsupported protocol version {}", message.version);
     }
     validate_sender(&message.sender)?;
-    send_response(&mut stream, true, "pong", 0, 0).await
+    let local = stream.peer_addr()?.ip().is_loopback();
+    // Tray health checks must not depend on a config lock or disk I/O.
+    let paired = if local && message.sender.id == devices.identity.id {
+        false
+    } else {
+        let store = devices.paired.clone();
+        tokio::task::spawn_blocking(move || store.list())
+            .await??
+            .iter()
+            .any(|d| d.id == message.sender.id)
+    };
+    write_json(
+        &mut stream,
+        &Pong {
+            ok: true,
+            message: "pong".into(),
+            receiver_id: Some(devices.identity.id),
+            name: Some(devices.identity.name.clone()),
+            emoji: Some(devices.identity.emoji.clone()),
+            process_id: local.then(std::process::id),
+            paired: Some(paired),
+            clipboard_sync: Some(devices.clipboard_sync),
+        },
+    )
+    .await
 }
 
 async fn receive_connection(
@@ -186,11 +239,31 @@ async fn receive_connection(
         return Err(error);
     }
     if message.connected {
-        paired_devices.add(PairedDevice::new(
-            message.sender.id,
-            message.sender.name,
-            message.emoji,
-        ))?;
+        // A network request alone must never subscribe another machine to
+        // files copied on this computer. Existing links survive restarts.
+        let known = paired_devices
+            .list()?
+            .iter()
+            .any(|d| d.id == message.sender.id);
+        if !known
+            && !matches!(
+                time::timeout(
+                    CONFIRMATION_TIMEOUT,
+                    confirmation::pair(&message.sender, stream.peer_addr()?)
+                )
+                .await,
+                Ok(Ok(true))
+            )
+        {
+            return send_response(&mut stream, false, "对方未同意配对或确认超时", 0, 0).await;
+        }
+        let mut device = PairedDevice::new(message.sender.id, message.sender.name, message.emoji);
+        let ip = stream.peer_addr()?.ip();
+        device.addr = message
+            .transfer_port
+            .filter(|port| *port != 0)
+            .map(|port| SocketAddr::new(ip, port));
+        paired_devices.add(device)?;
     } else {
         paired_devices.remove(message.sender.id)?;
     }
@@ -202,7 +275,7 @@ async fn receive_files(
     peer: SocketAddr,
     download_dir: &Path,
     policy: ReceivePolicy,
-    trusted_devices: &TrustedDevices,
+    devices: &DeviceStores,
     registry: &TransferRegistry,
     manifest: Manifest,
 ) -> Result<()> {
@@ -224,19 +297,26 @@ async fn receive_files(
         .iter()
         .try_fold(0_u64, |total, entry| total.checked_add(entry.size))
         .context("传输总大小溢出")?;
-    let authorized = match if manifest.intent == TransferIntent::Clipboard {
-        Ok(true)
-    } else {
-        authorize_transfer(
-            policy,
-            trusted_devices,
-            &manifest.sender,
-            peer,
-            &manifest.files,
-            total_bytes,
-        )
-        .await
-    } {
+    if manifest.intent == TransferIntent::Clipboard
+        && (!devices.clipboard_sync
+            || !devices
+                .paired
+                .list()?
+                .iter()
+                .any(|d| d.id == manifest.sender.id))
+    {
+        return send_response(&mut stream, false, "未开启文件同步或设备尚未配对", 0, 0).await;
+    }
+    let authorized = match authorize_transfer(
+        policy,
+        &devices.trusted,
+        &manifest.sender,
+        peer,
+        &manifest.files,
+        total_bytes,
+    )
+    .await
+    {
         Ok(authorized) => authorized,
         Err(error) => {
             send_response(&mut stream, false, "无法完成接收确认", 0, 0).await?;
@@ -567,82 +647,11 @@ async fn receive_benchmark(mut stream: TcpStream, message: BenchmarkRequest) -> 
     .await
 }
 
-async fn receive_clipboard_text(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    clipboard: &ClipboardBridge,
-    message: ClipboardText,
-) -> Result<()> {
-    if message.version != PROTOCOL_VERSION {
-        send_response(&mut stream, false, "协议版本不兼容", 0, 0).await?;
-        bail!("unsupported protocol version {}", message.version);
-    }
-    if let Err(error) = validate_sender(&message.sender) {
-        send_response(&mut stream, false, &error.to_string(), 0, 0).await?;
-        return Err(error);
-    }
-    if message.event_id.is_nil() || message.text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-        send_response(&mut stream, false, "剪贴板内容无效或过大", 0, 0).await?;
-        bail!("invalid clipboard text message");
-    }
-    clipboard.apply_text(&message.text)?;
-    send_response(
-        &mut stream,
-        true,
-        "clipboard updated",
-        0,
-        message.text.len() as u64,
-    )
-    .await?;
-    println!(
-        "已同步来自 {} ({}) 的文本剪贴板（{} 字节）",
-        message.sender.name,
-        peer,
-        message.text.len()
-    );
-    Ok(())
-}
-
-async fn receive_clipboard_image(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    clipboard: &ClipboardBridge,
-    message: ClipboardImage,
-) -> Result<()> {
-    if let Err(error) = validate_clipboard_image(&message) {
-        send_response(&mut stream, false, &error.to_string(), 0, 0).await?;
-        return Err(error);
-    }
-    let length = usize::try_from(message.length)?;
-    let mut png = vec![0_u8; length];
-    time::timeout(Duration::from_secs(30), stream.read_exact(&mut png))
+async fn connect(target: SocketAddr) -> Result<TcpStream> {
+    time::timeout(Duration::from_secs(5), TcpStream::connect(target))
         .await
-        .context("接收剪贴板图片超时")??;
-    if let Err(error) = validate_png_dimensions(&png, message.width, message.height) {
-        send_response(&mut stream, false, &error.to_string(), 0, 0).await?;
-        return Err(error);
-    }
-    if *blake3::hash(&png).as_bytes() != message.blake3 {
-        send_response(&mut stream, false, "剪贴板图片校验失败", 0, 0).await?;
-        bail!("clipboard image checksum mismatch");
-    }
-    if let Err(error) = clipboard.apply_image(&png, message.width, message.height) {
-        send_response(&mut stream, false, &error.to_string(), 0, 0).await?;
-        return Err(error);
-    }
-    send_response(
-        &mut stream,
-        true,
-        "clipboard image updated",
-        0,
-        message.length,
-    )
-    .await?;
-    println!(
-        "已同步来自 {} ({}) 的图片剪贴板（{}x{}，{} 字节）",
-        message.sender.name, peer, message.width, message.height, message.length
-    );
-    Ok(())
+        .with_context(|| format!("连接 {target} 超时"))?
+        .with_context(|| format!("连接 {target} 失败"))
 }
 
 pub async fn send_paths(
@@ -651,40 +660,6 @@ pub async fn send_paths(
     sender: &Identity,
 ) -> Result<TransferReceipt> {
     send_paths_with_intent(target, paths, sender, TransferIntent::Manual).await
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-pub async fn send_clipboard_image(
-    target: SocketAddr,
-    png: &[u8],
-    width: u32,
-    height: u32,
-    event_id: Uuid,
-    sender: &Identity,
-) -> Result<()> {
-    let length = u64::try_from(png.len())?;
-    let message = ClipboardImage {
-        version: PROTOCOL_VERSION,
-        sender: sender_identity(sender),
-        event_id,
-        width,
-        height,
-        length,
-        blake3: *blake3::hash(png).as_bytes(),
-    };
-    validate_clipboard_image(&message)?;
-    validate_png_dimensions(png, width, height)?;
-    let mut stream = TcpStream::connect(target)
-        .await
-        .with_context(|| format!("连接 {target} 失败"))?;
-    stream.set_nodelay(true)?;
-    write_json(&mut stream, &Request::ClipboardImage(message)).await?;
-    stream.write_all(png).await?;
-    let response: Response = read_json(&mut stream).await?;
-    if !response.ok {
-        bail!("接收端拒绝剪贴板图片同步: {}", response.message);
-    }
-    Ok(())
 }
 
 pub async fn set_peer_connection(
@@ -704,10 +679,16 @@ pub async fn set_peer_connection(
             sender: sender_identity(sender),
             emoji: sender.emoji.clone(),
             connected,
+            transfer_port: Some(sender.transfer_port),
         }),
     )
     .await?;
-    let response: Response = time::timeout(Duration::from_secs(2), read_json(&mut stream))
+    let timeout = if connected {
+        CONFIRMATION_TIMEOUT + Duration::from_secs(5)
+    } else {
+        Duration::from_secs(2)
+    };
+    let response: Response = time::timeout(timeout, read_json(&mut stream))
         .await
         .context("等待设备响应超时")??;
     if !response.ok {
@@ -732,13 +713,16 @@ pub async fn send_paths_with_intent(
         chunk_size: CHUNK_SIZE,
         files: sources.iter().map(|source| source.entry.clone()).collect(),
     };
-    let mut stream = TcpStream::connect(target)
-        .await
-        .with_context(|| format!("连接 {target} 失败"))?;
+    let mut stream = connect(target).await?;
     stream.set_nodelay(true)?;
     write_json(&mut stream, &Request::FileTransfer(manifest)).await?;
 
-    let response: Response = read_json(&mut stream).await?;
+    let response: Response = time::timeout(
+        CONFIRMATION_TIMEOUT + Duration::from_secs(30),
+        read_json(&mut stream),
+    )
+    .await
+    .context("等待接收端确认超时")??;
     if !response.ok {
         bail!("接收端拒绝传输: {}", response.message);
     }
@@ -753,7 +737,7 @@ pub async fn send_paths_with_intent(
     )
     .await?;
 
-    let mut stream = TcpStream::connect(target).await?;
+    let mut stream = connect(target).await?;
     stream.set_nodelay(true)?;
     write_json(
         &mut stream,
@@ -764,7 +748,9 @@ pub async fn send_paths_with_intent(
         }),
     )
     .await?;
-    let response: Response = read_json(&mut stream).await?;
+    let response: Response = time::timeout(Duration::from_secs(120), read_json(&mut stream))
+        .await
+        .context("等待接收端完成传输超时")??;
     if !response.ok {
         bail!("接收端完成传输失败: {}", response.message);
     }
@@ -785,22 +771,22 @@ async fn send_missing_chunks(
         return Ok(());
     }
     let queue = Arc::new(AsyncMutex::new(VecDeque::from(chunks)));
-    let mut workers = Vec::new();
+    let mut workers = tokio::task::JoinSet::new();
     for _ in 0..PARALLEL_STREAMS {
         let queue = Arc::clone(&queue);
         let sources = Arc::clone(&sources);
         let sender = sender.clone();
-        workers.push(tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 let Some(chunk) = queue.lock().await.pop_front() else {
                     return Ok::<(), anyhow::Error>(());
                 };
                 send_file_chunk(target, &sources, &sender, transfer_id, chunk).await?;
             }
-        }));
+        });
     }
-    for worker in workers {
-        worker.await.context("分块传输任务异常退出")??;
+    while let Some(result) = workers.join_next().await {
+        result.context("分块传输任务异常退出")??;
     }
     Ok(())
 }
@@ -815,9 +801,7 @@ async fn send_file_chunk(
     let source = sources
         .get(chunk.file_index as usize)
         .context("接收端请求了无效文件索引")?;
-    let mut stream = TcpStream::connect(target)
-        .await
-        .with_context(|| format!("连接 {target} 失败"))?;
+    let mut stream = connect(target).await?;
     stream.set_nodelay(true)?;
     write_json(
         &mut stream,
@@ -842,13 +826,17 @@ async fn send_file_chunk(
         if read == 0 {
             bail!("文件在传输期间被截短: {}", source.source_path.display());
         }
-        stream.write_all(&buffer[..read]).await?;
+        time::timeout(Duration::from_secs(60), stream.write_all(&buffer[..read]))
+            .await
+            .context("发送分块超时")??;
         hasher.update(&buffer[..read]);
         remaining -= read as u64;
     }
     stream.write_all(hasher.finalize().as_bytes()).await?;
     stream.flush().await?;
-    let response: Response = read_json(&mut stream).await?;
+    let response: Response = time::timeout(Duration::from_secs(60), read_json(&mut stream))
+        .await
+        .context("等待分块确认超时")??;
     if !response.ok {
         bail!("接收端拒绝分块: {}", response.message);
     }
@@ -888,7 +876,7 @@ pub async fn run_benchmark(
 }
 
 async fn run_benchmark_stream(target: SocketAddr, bytes: u64, sender: &Identity) -> Result<()> {
-    let mut stream = TcpStream::connect(target).await?;
+    let mut stream = connect(target).await?;
     stream.set_nodelay(true)?;
     write_json(
         &mut stream,
@@ -914,34 +902,6 @@ async fn run_benchmark_stream(target: SocketAddr, bytes: u64, sender: &Identity)
     let complete: Response = read_json(&mut stream).await?;
     if !complete.ok || complete.bytes != bytes {
         bail!("接收端基准结果无效");
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-pub async fn send_clipboard_text(
-    target: SocketAddr,
-    text: &str,
-    event_id: Uuid,
-    sender: &Identity,
-) -> Result<()> {
-    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-        bail!("文本剪贴板超过 1 MiB 限制");
-    }
-    let message = ClipboardText {
-        version: PROTOCOL_VERSION,
-        sender: sender_identity(sender),
-        event_id,
-        text: text.to_owned(),
-    };
-    let mut stream = TcpStream::connect(target)
-        .await
-        .with_context(|| format!("连接 {target} 失败"))?;
-    stream.set_nodelay(true)?;
-    write_json(&mut stream, &Request::ClipboardText(message)).await?;
-    let response: Response = read_json(&mut stream).await?;
-    if !response.ok {
-        bail!("接收端拒绝剪贴板同步: {}", response.message);
     }
     Ok(())
 }
@@ -1188,34 +1148,6 @@ fn validate_sender(sender: &SenderIdentity) -> Result<()> {
     Ok(())
 }
 
-fn validate_clipboard_image(message: &ClipboardImage) -> Result<()> {
-    validate_sender(&message.sender)?;
-    let pixels = u64::from(message.width).saturating_mul(u64::from(message.height));
-    if message.version != PROTOCOL_VERSION
-        || message.event_id.is_nil()
-        || message.length == 0
-        || message.length > MAX_CLIPBOARD_IMAGE_BYTES as u64
-        || pixels == 0
-        || pixels > MAX_CLIPBOARD_IMAGE_PIXELS
-    {
-        bail!("剪贴板图片信息无效或超过限制");
-    }
-    Ok(())
-}
-
-fn validate_png_dimensions(png: &[u8], expected_width: u32, expected_height: u32) -> Result<()> {
-    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if png.len() < 24 || &png[..8] != PNG_SIGNATURE || &png[12..16] != b"IHDR" {
-        bail!("剪贴板图片不是有效的 PNG 数据");
-    }
-    let width = u32::from_be_bytes(png[16..20].try_into()?);
-    let height = u32::from_be_bytes(png[20..24].try_into()?);
-    if (width, height) != (expected_width, expected_height) {
-        bail!("剪贴板 PNG 尺寸与声明不一致");
-    }
-    Ok(())
-}
-
 fn validate_emoji(emoji: &str) -> Result<()> {
     let emoji = emoji.trim();
     if emoji.is_empty() || emoji.chars().count() > 12 || emoji.chars().any(char::is_control) {
@@ -1336,17 +1268,6 @@ mod tests {
         assert!(validate_manifest(&manifest).is_err());
     }
 
-    #[test]
-    fn validates_clipboard_png_header_dimensions() {
-        let mut png_header = Vec::from(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice());
-        png_header.extend_from_slice(&1920_u32.to_be_bytes());
-        png_header.extend_from_slice(&1080_u32.to_be_bytes());
-
-        assert!(validate_png_dimensions(&png_header, 1920, 1080).is_ok());
-        assert!(validate_png_dimensions(&png_header, 1080, 1920).is_err());
-        assert!(validate_png_dimensions(b"not a png", 1, 1).is_err());
-    }
-
     #[tokio::test]
     async fn connection_updates_are_persisted_by_the_receiver() {
         let root = std::env::temp_dir().join(format!("clip-it-link-test-{}", Uuid::new_v4()));
@@ -1373,7 +1294,14 @@ mod tests {
             transfer_port: crate::protocol::TRANSFER_PORT,
         };
 
+        paired
+            .add(PairedDevice::new(sender.id, "旧设备名".into(), "💻".into()))
+            .unwrap();
         set_peer_connection(address, &sender, true).await.unwrap();
+        assert_eq!(
+            paired.list().unwrap()[0].addr,
+            Some(SocketAddr::from(([127, 0, 0, 1], sender.transfer_port)))
+        );
         assert!(
             paired
                 .list()
@@ -1391,44 +1319,6 @@ mod tests {
                 .any(|device| device.id == sender.id)
         );
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    #[tokio::test]
-    async fn clipboard_image_uses_binary_payload_after_header() {
-        let mut png = Vec::from(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice());
-        png.extend_from_slice(&2_u32.to_be_bytes());
-        png.extend_from_slice(&3_u32.to_be_bytes());
-        png.extend_from_slice(b"binary-payload");
-        let expected = png.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let receiver = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request: Request = read_json(&mut stream).await.unwrap();
-            let Request::ClipboardImage(message) = request else {
-                panic!("expected clipboard image");
-            };
-            let mut payload = vec![0_u8; message.length as usize];
-            stream.read_exact(&mut payload).await.unwrap();
-            assert_eq!(payload, expected);
-            assert_eq!((message.width, message.height), (2, 3));
-            assert_eq!(*blake3::hash(&payload).as_bytes(), message.blake3);
-            send_response(&mut stream, true, "ok", 0, message.length)
-                .await
-                .unwrap();
-        });
-        let sender = Identity {
-            id: Uuid::new_v4(),
-            name: "截图设备".into(),
-            emoji: "📸".into(),
-            transfer_port: crate::protocol::TRANSFER_PORT,
-        };
-
-        send_clipboard_image(address, &png, 2, 3, Uuid::new_v4(), &sender)
-            .await
-            .unwrap();
-        receiver.await.unwrap();
     }
 
     #[test]

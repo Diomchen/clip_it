@@ -66,6 +66,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>ClipIt 需要在局域网内查找你的其他设备并传输文件。</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

@@ -10,6 +10,7 @@ $DistDir = if ($env:DIST_DIR) { $env:DIST_DIR } else { Join-Path $RootDir "dist"
 $Target = "x86_64-pc-windows-msvc"
 
 cargo build --manifest-path (Join-Path $RootDir "Cargo.toml") --release --locked --target $Target
+if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
 
 $PackageName = "ClipIt-$Version-windows-x86_64"
 $PackageDir = Join-Path $DistDir $PackageName
