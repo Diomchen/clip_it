@@ -54,8 +54,26 @@ impl Fixture {
                 .unwrap(),
         );
         let deadline = Instant::now() + Duration::from_secs(8);
+        let child = self.child.as_mut().unwrap();
+        let ping = serde_json::json!({"type":"ping","data":{
+            "version":4,"sender":{"id":Uuid::new_v4(),"name":"probe"}
+        }});
         loop {
-            if let Ok(stream) = TcpStream::connect(addr) {
+            // A TCP connect can succeed transiently while the port is being
+            // handed off. Wait for this receiver's pong before starting a test.
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "receiver exited during startup"
+            );
+            if let Ok(probe) = TcpStream::connect(addr)
+                && probe
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .is_ok()
+                && let Ok(pong) = try_exchange(probe, &ping)
+                && pong["process_id"] == child.id()
+                && pong["message"] == "pong"
+            {
+                let stream = TcpStream::connect(addr).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -253,17 +271,26 @@ fn managed_receiver_exits_when_its_tray_disappears() {
     }
 }
 
-fn exchange(mut stream: TcpStream, request: serde_json::Value) -> serde_json::Value {
-    let bytes = serde_json::to_vec(&request).unwrap();
-    stream
-        .write_all(&(bytes.len() as u32).to_be_bytes())
-        .unwrap();
-    stream.write_all(&bytes).unwrap();
+fn exchange(stream: TcpStream, request: serde_json::Value) -> serde_json::Value {
+    try_exchange(stream, &request).unwrap()
+}
+
+fn try_exchange(
+    mut stream: TcpStream,
+    request: &serde_json::Value,
+) -> std::io::Result<serde_json::Value> {
+    let bytes = serde_json::to_vec(request)?;
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&bytes)?;
     let mut len = [0u8; 4];
-    stream.read_exact(&mut len).unwrap();
-    let mut response = vec![0; u32::from_be_bytes(len) as usize];
-    stream.read_exact(&mut response).unwrap();
-    serde_json::from_slice(&response).unwrap()
+    stream.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > 1024 * 1024 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut response = vec![0; len];
+    stream.read_exact(&mut response)?;
+    Ok(serde_json::from_slice(&response)?)
 }
 
 #[test]

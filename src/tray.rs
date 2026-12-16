@@ -72,6 +72,8 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
     let mut tray_icon: Option<TrayIcon> = None;
     let mut available_update: Option<UpdateInfo> = None;
     let mut update_busy = true;
+    let mut startup_check = true;
+    let mut retry_update_at = None;
     let mut next_health_check = Instant::now() + Duration::from_secs(1);
     let runtime = tokio::runtime::Handle::current();
 
@@ -99,6 +101,13 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 next_health_check = Instant::now() + Duration::from_secs(2);
                 *control_flow = ControlFlow::WaitUntil(next_health_check);
+                if retry_update_at.is_some_and(|when| Instant::now() >= when) && !update_busy {
+                    retry_update_at = None;
+                    update_busy = true;
+                    update_item.set_enabled(false);
+                    update_item.set_text("正在检查更新…");
+                    check_for_update(update_proxy.clone());
+                }
                 if let Some(pid) = service.poll(&mut current_config, &status) {
                     let identity = current_config.identity.clone();
                     let proxy = health_proxy.clone();
@@ -119,11 +128,16 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
                 } else if event.id == *configure.id() {
                     spawn_settings(&current_config);
                 } else if event.id == *update_item.id() && !update_busy {
+                    retry_update_at = None;
                     update_busy = true;
                     update_item.set_enabled(false);
                     if let Some(update) = &available_update {
                         update_item.set_text(format!("正在安装 v{}…", update.version));
-                        install_update(current_config.config_dir.clone(), update_proxy.clone());
+                        install_update(
+                            current_config.config_dir.clone(),
+                            update.clone(),
+                            update_proxy.clone(),
+                        );
                     } else {
                         update_item.set_text("正在检查更新…");
                         check_for_update(update_proxy.clone());
@@ -164,11 +178,18 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
                         available_update = None;
                     }
                     Err(error) => {
-                        eprintln!("检查 ClipIt 更新失败: {error}");
-                        update_item.set_text("检查更新失败（点此重试）");
+                        update_error(&current_config, "检查更新", &error);
+                        // Login can precede Wi-Fi or the user's proxy becoming ready.
+                        if startup_check {
+                            retry_update_at = Some(Instant::now() + Duration::from_secs(30));
+                            update_item.set_text("检查更新失败（稍后自动重试）");
+                        } else {
+                            update_item.set_text("检查更新失败（点此重试）");
+                        }
                         available_update = None;
                     }
                 }
+                startup_check = false;
             }
             Event::UserEvent(UserEvent::UpdateInstalled(result)) => match result {
                 Ok(version) => {
@@ -178,7 +199,7 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
                     *control_flow = ControlFlow::Exit;
                 }
                 Err(error) => {
-                    eprintln!("安装 ClipIt 更新失败: {error}");
+                    update_error(&current_config, "安装更新", &error);
                     update_busy = false;
                     update_item.set_text("安装更新失败（点此重试）");
                     update_item.set_enabled(true);
@@ -197,10 +218,22 @@ fn check_for_update(proxy: EventLoopProxy<UserEvent>) {
     });
 }
 
-fn install_update(config_dir: std::path::PathBuf, proxy: EventLoopProxy<UserEvent>) {
+fn update_error(config: &AppConfig, stage: &str, error: &str) {
+    let message = format!("ClipIt v{} {stage}失败: {error}", env!("CARGO_PKG_VERSION"));
+    eprintln!("{message}");
+    let _ = std::fs::write(config.config_dir.join("update.log"), message);
+}
+
+fn install_update(
+    config_dir: std::path::PathBuf,
+    update: UpdateInfo,
+    proxy: EventLoopProxy<UserEvent>,
+) {
     std::thread::spawn(move || {
+        // Install the exact signed version shown in the menu. The network may
+        // have changed since the check, or a new release may have appeared.
         let result =
-            update::install_latest(&config_dir, None).map_err(|error| format!("{error:#}"));
+            update::install(&config_dir, &update, None).map_err(|error| format!("{error:#}"));
         let _ = proxy.send_event(UserEvent::UpdateInstalled(result));
     });
 }

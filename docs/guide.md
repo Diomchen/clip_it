@@ -110,14 +110,18 @@ clip-it integrate remove
 
 ### 更新
 
-托盘会在启动时检查 GitHub Release。有新版本时，点「安装更新」即可下载并替换应用。也可以在终端执行：
+托盘会在启动时检查更新。若此时网络还没连上，首次检查失败后会在约 30 秒后再试一次，也可以点菜单立即重试。发现新版本后，点「安装更新」会安装菜单中显示的版本。也可以在终端执行：
 
 ```powershell
 clip-it update check
 clip-it update install
 ```
 
-更新时先验证发布清单的 Ed25519 签名，只接受本项目 GitHub Release 的下载地址，再核对文件大小和 SHA-256。Windows 更新独立 EXE，macOS 替换整个 `ClipIt.app`。替换失败会保留或恢复原应用。
+**GitHub 连不上时。** ClipIt 优先直连 GitHub Releases。检查失败时会并行尝试 `ghfast.top`、`gh-proxy.com`、`gh-proxy.org` 三条第三方加速线路，在通过验签的结果中选择最高版本。安装包下载中断或校验失败时也会切换线路。若只想直连 GitHub，请在启动 ClipIt 前设置环境变量 `CLIP_IT_UPDATE_DIRECT_ONLY=1`。
+
+备用线路只用于获取公开的更新文件，不参与局域网传输。每条线路都必须提供同一份发布清单及其匹配的 Ed25519 签名。ClipIt 只接受清单中指向本项目 GitHub Release 的地址，安装前会核对文件大小和 SHA-256，复用已下载的安装包时也会重新校验。Windows 更新独立 EXE，macOS 替换整个 `ClipIt.app`。
+
+**仍然失败时。** 在[配置目录](#网络和目录)中查看 `update.log`，里面记录了最近一次托盘更新失败的原因。macOS 上如果安装后仍是旧版本，可再看 `updates/<版本>/install.log`。旧版无法自行更新时，退出 ClipIt，从[正式发布页](https://github.com/Diomchen/clip_it/releases/latest)下载并替换应用，无需删除配置或重新配对。
 
 ### 局域网测速
 

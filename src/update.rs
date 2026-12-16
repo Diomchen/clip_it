@@ -1,10 +1,12 @@
+mod sources;
+
+use sources::{GITHUB, Source};
 use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::Path,
-    sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -21,6 +23,7 @@ const MANIFEST_URL: &str =
     "https://github.com/Diomchen/clip_it/releases/latest/download/update-manifest.json";
 const SIGNATURE_URL: &str =
     "https://github.com/Diomchen/clip_it/releases/latest/download/update-manifest.sig";
+const RELEASE_PREFIX: &str = "https://github.com/Diomchen/clip_it/releases/download/";
 const USER_AGENT: &str = concat!("ClipIt/", env!("CARGO_PKG_VERSION"));
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 4096;
@@ -49,94 +52,98 @@ struct UpdateArtifact {
 
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
-    pub version: String,
+    pub version: Version,
     artifact: UpdateArtifact,
+    source: Source,
 }
 
 pub fn check_for_update() -> Result<Option<UpdateInfo>> {
-    let manifest_bytes =
-        download_small(MANIFEST_URL, MAX_MANIFEST_BYTES).context("下载更新清单失败")?;
-    let signature =
-        download_small(SIGNATURE_URL, MAX_SIGNATURE_BYTES).context("下载更新签名失败")?;
-    verify_manifest(&manifest_bytes, &signature)?;
-
-    let manifest: UpdateManifest =
-        serde_json::from_slice(&manifest_bytes).context("更新清单格式无效")?;
-    if manifest.schema != 1 {
-        bail!("不支持的更新清单版本 {}", manifest.schema);
-    }
-    let remote = Version::parse(&manifest.version).context("更新版本号无效")?;
+    let agent = sources::agent()?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).context("当前版本号无效")?;
-    if remote <= current {
-        return Ok(None);
-    }
-    let key = platform_artifact_key()?;
-    let artifact = manifest
-        .artifacts
-        .get(key)
-        .with_context(|| format!("更新清单缺少当前平台安装包 {key}"))?
-        .clone();
-    validate_artifact(&artifact)?;
-    Ok(Some(UpdateInfo {
-        version: remote.to_string(),
-        artifact,
-    }))
+    sources::check(sources::mirrors(), |source| {
+        // One budget per pair, including redirects. Reuse connections but never
+        // pair a manifest from one source with a signature from another.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        check_release(
+            source,
+            &current,
+            platform_artifact_key,
+            &UPDATE_PUBLIC_KEY,
+            |url, limit| {
+                let response = source.get(&agent, url, Some(deadline))?;
+                read_small(response.into_reader(), limit)
+            },
+        )
+    })
 }
 
-pub fn install_latest(config_dir: &Path, parent_pid: Option<u32>) -> Result<String> {
-    let update = check_for_update()?.context("当前已是最新版本")?;
-    let update_dir = config_dir.join("updates").join(&update.version);
-    fs::create_dir_all(&update_dir).context("创建更新暂存目录失败")?;
-    let filename = update
-        .artifact
-        .url
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
-        .context("更新安装包名称无效")?;
-    let destination = update_dir.join(filename);
-    download_artifact(&update.artifact, &destination)?;
-    stage_install(&destination, &update_dir, parent_pid)?;
-    Ok(update.version)
-}
-
-/// `ureq` is built with `default-features = false`, which disables its bundled
-/// rustls backend; HTTPS only works through an agent that carries an explicit
-/// TLS connector. Using the OS stack (schannel / Security.framework) keeps the
-/// binary small and trusts the system certificate store.
-fn http_agent(total_timeout: Option<Duration>) -> Result<ureq::Agent> {
-    let connector = native_tls::TlsConnector::new().context("初始化系统 TLS 组件失败")?;
-    let mut builder = ureq::AgentBuilder::new()
-        .tls_connector(Arc::new(connector))
-        .try_proxy_from_env(true)
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(30));
-    if let Some(timeout) = total_timeout {
-        builder = builder.timeout(timeout);
-    }
-    Ok(builder.build())
-}
-
-fn download_small(url: &str, limit: usize) -> Result<Vec<u8>> {
-    let response = http_agent(Some(Duration::from_secs(30)))?
-        .get(url)
-        .set("User-Agent", USER_AGENT)
-        .call()
-        .with_context(|| format!("请求 {url} 失败"))?;
+fn read_small(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    reader.take((limit + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         bail!("远端响应超过大小限制");
     }
     Ok(bytes)
 }
 
-fn verify_manifest(manifest: &[u8], signature_text: &[u8]) -> Result<()> {
-    verify_manifest_with_key(manifest, signature_text, &UPDATE_PUBLIC_KEY)
+fn check_release(
+    source: Source,
+    current: &Version,
+    platform: fn() -> Result<&'static str>,
+    public_key: &[u8; 32],
+    fetch: impl Fn(&str, usize) -> Result<Vec<u8>>,
+) -> Result<Option<UpdateInfo>> {
+    let manifest_bytes = fetch(MANIFEST_URL, MAX_MANIFEST_BYTES).context("下载更新清单失败")?;
+    let signature = fetch(SIGNATURE_URL, MAX_SIGNATURE_BYTES).context("下载更新签名失败")?;
+    verify_manifest_with_key(&manifest_bytes, &signature, public_key)?;
+    let manifest: UpdateManifest =
+        serde_json::from_slice(&manifest_bytes).context("更新清单格式无效")?;
+    if manifest.schema != 1 {
+        bail!("不支持的更新清单版本 {}", manifest.schema);
+    }
+    let version = Version::parse(&manifest.version).context("更新版本号无效")?;
+    if &version <= current {
+        return Ok(None);
+    }
+    let key = platform()?;
+    let artifact = manifest
+        .artifacts
+        .get(key)
+        .with_context(|| format!("更新清单缺少当前平台安装包 {key}"))?
+        .clone();
+    validate_artifact(&artifact)?;
+    if !artifact
+        .url
+        .starts_with(&format!("{RELEASE_PREFIX}v{version}/"))
+    {
+        bail!("安装包地址与更新版本不一致");
+    }
+    Ok(Some(UpdateInfo {
+        version,
+        artifact,
+        source,
+    }))
+}
+
+pub fn install_latest(config_dir: &Path, parent_pid: Option<u32>) -> Result<String> {
+    let update = check_for_update()?.context("当前已是最新版本")?;
+    install(config_dir, &update, parent_pid)
+}
+
+pub fn install(config_dir: &Path, update: &UpdateInfo, parent_pid: Option<u32>) -> Result<String> {
+    let update_dir = config_dir.join("updates").join(update.version.to_string());
+    fs::create_dir_all(&update_dir).context("创建更新暂存目录失败")?;
+    let destination = update_dir.join(validate_artifact(&update.artifact)?);
+    let agent = sources::agent()?;
+    download_artifact(update, &destination, sources::mirrors(), |source| {
+        // The installer can be large. Retain the socket timeouts without the
+        // short overall deadline used for metadata.
+        Ok(source
+            .get(&agent, &update.artifact.url, None)?
+            .into_reader())
+    })?;
+    stage_install(&destination, &update_dir, parent_pid)?;
+    Ok(update.version.to_string())
 }
 
 fn verify_manifest_with_key(
@@ -155,12 +162,20 @@ fn verify_manifest_with_key(
         .context("更新清单签名验证失败")
 }
 
-fn validate_artifact(artifact: &UpdateArtifact) -> Result<()> {
-    if !artifact
+fn validate_artifact(artifact: &UpdateArtifact) -> Result<&str> {
+    let (tag, filename) = artifact
         .url
-        .starts_with("https://github.com/Diomchen/clip_it/releases/download/")
-    {
-        bail!("更新下载地址不受信任");
+        .strip_prefix(RELEASE_PREFIX)
+        .and_then(|path| path.split_once('/'))
+        .context("更新下载地址不受信任")?;
+    let safe_segment = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'+'))
+    };
+    if !tag.starts_with('v') || !safe_segment(tag) || !safe_segment(filename) {
+        bail!("更新安装包路径无效");
     }
     if artifact.size == 0 || artifact.size > MAX_UPDATE_BYTES {
         bail!("更新安装包大小无效");
@@ -169,42 +184,62 @@ fn validate_artifact(artifact: &UpdateArtifact) -> Result<()> {
     {
         bail!("更新安装包 SHA-256 无效");
     }
-    Ok(())
+    Ok(filename)
 }
 
-fn download_artifact(artifact: &UpdateArtifact, destination: &Path) -> Result<()> {
+fn download_artifact<R: Read>(
+    update: &UpdateInfo,
+    destination: &Path,
+    backups: &[Source],
+    fetch: impl Fn(Source) -> Result<R>,
+) -> Result<()> {
+    let artifact = &update.artifact;
     validate_artifact(artifact)?;
-    let temporary = destination.with_extension("download");
-    // No overall timeout here: installers can be large and slow to fetch. The
-    // connect/read timeouts on the agent still prevent an indefinite hang.
-    let response = http_agent(None)?
-        .get(&artifact.url)
-        .set("User-Agent", USER_AGENT)
-        .call()
-        .context("下载更新安装包失败")?;
-    let mut reader = response.into_reader().take(artifact.size.saturating_add(1));
-    let mut file = fs::File::create(&temporary).context("创建更新临时文件失败")?;
-    let copied = std::io::copy(&mut reader, &mut file)?;
-    file.flush()?;
-    if copied != artifact.size {
-        let _ = fs::remove_file(&temporary);
-        bail!("更新安装包大小与签名清单不一致");
+    let directory = destination.parent().context("更新暂存目录无效")?;
+    // Allow an interrupted installation to reuse a previously verified file,
+    // but never trust the staging directory or cached size on its own.
+    if fs::symlink_metadata(destination).is_ok_and(|m| m.is_file() && m.len() == artifact.size)
+        && sha256_file(destination)?.eq_ignore_ascii_case(&artifact.sha256)
+    {
+        return Ok(());
     }
-    let digest = sha256_file(&temporary)?;
-    if !digest.eq_ignore_ascii_case(&artifact.sha256) {
-        let _ = fs::remove_file(&temporary);
-        bail!("更新安装包 SHA-256 校验失败");
+    let mut failures = Vec::new();
+    let candidates = std::iter::once(update.source).chain(
+        std::iter::once(GITHUB)
+            .chain(backups.iter().copied())
+            .filter(|&s| s != update.source),
+    );
+    for source in candidates {
+        // A failed attempt cannot leave partial bytes for the next source or
+        // overwrite an existing installer. Only persist after both checks pass.
+        let mut temp =
+            tempfile::NamedTempFile::new_in(directory).context("创建更新临时文件失败")?;
+        let result = (|| -> Result<()> {
+            let mut reader = fetch(source)?.take(artifact.size + 1);
+            let copied = std::io::copy(&mut reader, &mut temp).context("读取更新安装包失败")?;
+            temp.flush()?;
+            if copied != artifact.size {
+                bail!("更新安装包大小与签名清单不一致");
+            }
+            if !sha256_file(temp.path())?.eq_ignore_ascii_case(&artifact.sha256) {
+                bail!("更新安装包 SHA-256 校验失败");
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            failures.push(format!("{}: {error:#}", source.0));
+            continue;
+        }
+        temp.persist(destination).context("保存更新安装包失败")?;
+        return Ok(());
     }
-    if destination.exists() {
-        fs::remove_file(destination).context("移除旧更新暂存文件失败")?;
-    }
-    fs::rename(&temporary, destination).context("保存更新安装包失败")
+    bail!("所有更新源下载失败：{}", failures.join("；"))
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
+    let mut buffer = [0_u8; 64 * 1024];
     loop {
         let length = file.read(&mut buffer)?;
         if length == 0 {
@@ -292,6 +327,8 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 
 #[cfg(target_os = "macos")]
 fn stage_install(artifact: &Path, update_dir: &Path, parent_pid: Option<u32>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let executable = std::env::current_exe().context("无法确定当前程序路径")?;
     let bundle = executable
         .ancestors()
@@ -303,7 +340,7 @@ fn stage_install(artifact: &Path, update_dir: &Path, parent_pid: Option<u32>) ->
         fs::remove_dir_all(&extracted).context("清理旧更新解压目录失败")?;
     }
     fs::create_dir_all(&extracted)?;
-    let status = Command::new("ditto")
+    let status = Command::new("/usr/bin/ditto")
         .args(["-x", "-k"])
         .arg(artifact)
         .arg(&extracted)
@@ -313,8 +350,14 @@ fn stage_install(artifact: &Path, update_dir: &Path, parent_pid: Option<u32>) ->
         bail!("解压 macOS 更新失败");
     }
     let source = extracted.join("ClipIt.app");
-    if !source.join("Contents/MacOS/clip-it").is_file() {
-        bail!("macOS 更新包缺少 ClipIt.app");
+    if !source.join("Contents/MacOS/clip-it").is_file()
+        || !Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&source)
+            .status()?
+            .success()
+    {
+        bail!("macOS 更新包缺少有效的 ClipIt.app");
     }
     let script = update_dir.join("install-update.sh");
     fs::write(
@@ -325,14 +368,15 @@ parent_pid="$1"
 updater_pid="$2"
 source_app="$3"
 destination_app="$4"
-backup_app="${destination_app}.clipit-backup"
+backup_app="${destination_app}.clipit-backup-$$"
+[[ -w "${destination_app:h}" && ! -e "$backup_app" ]] || { echo '无法替换应用，请检查安装位置和权限' >&2; exit 1; }
+printf R
+exec 1>/dev/null
 if [[ "$parent_pid" != "0" ]]; then kill "$parent_pid" 2>/dev/null || true; fi
 while kill -0 "$updater_pid" 2>/dev/null; do sleep 0.2; done
-rm -rf "$backup_app"
 mv "$destination_app" "$backup_app"
-if ditto "$source_app" "$destination_app"; then
+if ditto "$source_app" "$destination_app" && open "$destination_app"; then
   rm -rf "$backup_app"
-  open "$destination_app"
 else
   rm -rf "$destination_app"
   mv "$backup_app" "$destination_app"
@@ -342,20 +386,42 @@ rm -rf "$(dirname "$source_app")"
 rm -f "$0"
 "#,
     )?;
-    let status = Command::new("chmod").arg("700").arg(&script).status()?;
-    if !status.success() {
-        bail!("设置 macOS 更新脚本权限失败");
-    }
-    Command::new(&script)
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+    let mut command = Command::new(&script);
+    command
         .arg(parent_pid.unwrap_or(0).to_string())
         .arg(std::process::id().to_string())
         .arg(source)
         .arg(bundle)
+        .stderr(fs::File::create(update_dir.join("install.log"))?);
+    start_macos_installer(command)
+}
+
+#[cfg(target_os = "macos")]
+fn start_macos_installer(mut command: Command) -> Result<()> {
+    use std::os::{
+        fd::OwnedFd,
+        unix::{net::UnixStream, process::CommandExt},
+    };
+
+    // launchd cleans up the login agent's process group when the tray exits.
+    // Keep the installer independent, and wait for the script itself (not just
+    // spawn) to confirm that it actually started and can replace the bundle.
+    let (mut ready, writer) = UnixStream::pair()?;
+    ready.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
         .spawn()
         .context("启动 macOS 更新安装器失败")?;
+    drop(command);
+    let mut signal = [0];
+    if ready.read_exact(&mut signal).is_err() || signal[0] != b'R' {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("macOS 更新安装器未就绪，请检查安装位置、权限和 install.log");
+    }
     Ok(())
 }
 
@@ -380,6 +446,139 @@ mod tests {
         assert!(verify_manifest_with_key(b"tampered", signature.as_bytes(), &public).is_err());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tray_must_not_exit_if_installer_dies_before_ready() {
+        let mut command = Command::new("/bin/zsh");
+        command.args(["-c", "exit 1"]);
+        assert!(start_macos_installer(command).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installer_acknowledges_from_its_own_process_group() {
+        let mut command = Command::new("/bin/zsh");
+        command.args([
+            "-c",
+            r#"[[ $(/bin/ps -p $$ -o pgid=) -eq $$ ]] && printf R"#,
+        ]);
+        start_macos_installer(command).unwrap();
+    }
+
+    const BACKUPS: &[Source] = &[Source("one"), Source("two"), Source("three")];
+
+    fn signed_release(source: Source, version: &str, corrupt: bool) -> Result<Option<UpdateInfo>> {
+        let signer = SigningKey::from_bytes(&[9; 32]);
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "version": version, "artifacts": {
+                "test": { "url":format!("{RELEASE_PREFIX}v{version}/app.zip"), "size":4,
+                          "sha256":format!("{:x}", Sha256::digest(b"good")) }
+            }
+        }))?;
+        let sig = signer.sign(if corrupt { b"wrong release" } else { &bytes });
+        check_release(
+            source,
+            &Version::new(1, 0, 0),
+            || Ok("test"),
+            &signer.verifying_key().to_bytes(),
+            |url, _| match url {
+                MANIFEST_URL => Ok(bytes.clone()),
+                SIGNATURE_URL => Ok(STANDARD.encode(sig.to_bytes()).into_bytes()),
+                _ => panic!("unexpected metadata URL"),
+            },
+        )
+    }
+
+    #[test]
+    fn origin_success_does_not_contact_mirrors_or_downgrade() {
+        let result = sources::check(BACKUPS, |source| {
+            assert_eq!(source, GITHUB);
+            signed_release(source, "0.9.0", false)
+        })
+        .unwrap();
+        assert!(result.is_none());
+        assert!(sources::check(&[], |_| bail!("offline")).is_err());
+    }
+
+    #[test]
+    fn unreachable_origin_uses_highest_verified_backup_not_stale_or_forged_data() {
+        let update = sources::check(BACKUPS, |source| match source.0 {
+            "github.com" => bail!("timeout"),
+            "one" => signed_release(source, "1.10.0", false),
+            "two" => signed_release(source, "99.0.0", true),
+            _ => signed_release(source, "1.9.0", false),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(update.source, BACKUPS[0]);
+        assert_eq!(update.version, Version::new(1, 10, 0));
+        assert!(read_small(&b"12345"[..], 4).is_err());
+    }
+
+    #[test]
+    fn signatures_from_different_sources_cannot_be_combined() {
+        let signing = SigningKey::from_bytes(&[7; 32]);
+        let bytes = br#"{"schema":1,"version":"1.0.0","artifacts":{}}"#;
+        let result = sources::check(BACKUPS, |source| {
+            check_release(
+                source,
+                &Version::new(1, 0, 0),
+                || Ok("test"),
+                &signing.verifying_key().to_bytes(),
+                |url, _| match (source, url) {
+                    (GITHUB, MANIFEST_URL) => Ok(bytes.to_vec()),
+                    (GITHUB, _) => bail!("missing signature"),
+                    (_, MANIFEST_URL) => Ok(b"mirror error page".to_vec()),
+                    _ => Ok(STANDARD.encode(signing.sign(bytes).to_bytes()).into_bytes()),
+                },
+            )
+        });
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("下载更新签名失败"));
+        assert!(message.contains("签名验证失败"));
+    }
+
+    #[test]
+    fn download_retries_network_size_and_hash_failures_and_rechecks_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("app.zip");
+        let update = signed_release(BACKUPS[1], "1.1.0", false).unwrap().unwrap();
+        fs::write(&target, b"fake").unwrap();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        download_artifact(&update, &target, BACKUPS, |source| {
+            attempts.borrow_mut().push(source);
+            match source.0 {
+                "two" => bail!("offline"),
+                "github.com" => Ok(&b"short"[..]),
+                "one" => Ok(&b"fake"[..]),
+                _ => Ok(&b"good"[..]),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            *attempts.borrow(),
+            [BACKUPS[1], GITHUB, BACKUPS[0], BACKUPS[2]]
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"good");
+        download_artifact(&update, &target, BACKUPS, |_| -> Result<&[u8]> {
+            panic!("valid cache")
+        })
+        .unwrap();
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_download_never_replaces_existing_file_or_leaves_a_partial() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("app.zip");
+        fs::write(&target, b"old").unwrap();
+        let update = signed_release(GITHUB, "1.1.0", false).unwrap().unwrap();
+        let result = download_artifact(&update, &target, BACKUPS, |_| Ok(&b"fake"[..]));
+        assert!(result.unwrap_err().to_string().contains("SHA-256"));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+    }
+
     #[test]
     fn rejects_untrusted_or_malformed_artifacts() {
         let mut artifact = UpdateArtifact {
@@ -392,5 +591,25 @@ mod tests {
         assert!(validate_artifact(&artifact).is_ok());
         artifact.sha256 = "not-a-hash".into();
         assert!(validate_artifact(&artifact).is_err());
+    }
+
+    #[test]
+    fn only_canonical_release_paths_can_be_forwarded_to_mirrors() {
+        for path in [
+            "../other/update.exe",
+            "v1/..",
+            "v1/a/b",
+            "v1/a?token=s",
+            "v1/a#b",
+            "v1/%2e%2e",
+            "v1/a\\b",
+        ] {
+            let artifact = UpdateArtifact {
+                url: format!("https://github.com/Diomchen/clip_it/releases/download/{path}"),
+                sha256: "0".repeat(64),
+                size: 1,
+            };
+            assert!(validate_artifact(&artifact).is_err(), "{path}");
+        }
     }
 }

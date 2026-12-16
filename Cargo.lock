@@ -269,7 +269,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "clip-it"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -287,9 +287,11 @@ dependencies = [
  "sha2",
  "socket2",
  "tao",
+ "tempfile",
  "tokio",
  "tray-icon",
  "ureq",
+ "url",
  "uuid",
  "walkdir",
  "windows 0.59.0",
