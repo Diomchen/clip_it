@@ -106,7 +106,7 @@ clip-it integrate install
 clip-it integrate remove
 ```
 
-`configure` 打开设置，`startup` 管理登录启动，`integrate` 安装或移除 Windows 右键菜单和 macOS Finder 快速操作。Windows 11 的菜单通过当前用户的 `IExplorerCommand` 注册，不需要管理员权限；macOS 不需要系统扩展。移动程序后应重新注册菜单。
+`configure` 打开设置，`startup` 管理登录启动，`integrate` 安装或移除 Windows 右键菜单、macOS Finder 快速操作或 Ubuntu Nautilus 的 `Scripts → 使用 ClipIt 发送`。Ubuntu Linux 还支持 `clip-it --tray` 显式启动托盘；直接运行 `clip-it` 会在有图形会话时自动使用托盘，没有图形会话时使用无界面接收服务。Windows 11 的菜单通过当前用户的 `IExplorerCommand` 注册，不需要管理员权限；macOS 不需要系统扩展。移动程序后应重新注册菜单。
 
 ### 更新
 

@@ -27,10 +27,10 @@ url = "2.5"
 uuid = { version = "1.18", features = ["v4", "serde"] }
 walkdir = "2.5"
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-clipboard-rs = { version = "0.3.5", default-features = false }
-tao = { version = "0.35.3", default-features = false }
-tray-icon = { version = "0.24.1", default-features = false }
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+clipboard-rs = { version = "0.3.5", default-features = false, features = ["wayland"] }
+tao = { version = "0.35.3", default-features = false, features = ["x11", "dbus"] }
+tray-icon = { version = "0.24.1", default-features = false, features = ["gtk", "libxdo"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }

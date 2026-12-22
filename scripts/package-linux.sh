@@ -34,20 +34,31 @@ cp -R "$ROOT_DIR/docs" "$ARCHIVE_ROOT/docs"
 cat > "$ARCHIVE_ROOT/INSTALL.txt" <<'INSTALL'
 ClipIt for Ubuntu Linux (x86_64)
 
-This Linux build runs as a command-line application. With no arguments, it starts the receiver:
+This Linux build starts the receiver with a system tray when run inside a
+graphical desktop session. In a terminal or SSH session it safely falls back to
+a headless receiver:
 
     ./clip-it
 
-The binary also supports sending files and opening the browser-based panels:
+Use `./clip-it serve` to explicitly run headless, or `./clip-it --tray` to
+request the tray application. The binary also supports sending files and
+opening the browser-based panels:
 
     ./clip-it devices
     ./clip-it send --to 192.168.1.20:42490 photo.jpg
     ./clip-it pick photo.jpg
     ./clip-it configure
 
-Linux currently does not install a tray icon, file-manager context menu, or
-login-startup entry. Use the .deb package for a system-wide installation, or
-keep this directory when using the portable archive.
+The first graphical launch installs the Nautilus Scripts entry and an XDG
+login-startup entry for the current user. Ubuntu GNOME also needs the
+AppIndicator extension enabled for the tray icon to be visible. The `.deb`
+package installs its runtime dependencies automatically; for the portable
+archive, install them first:
+
+    sudo apt install libgtk-3-0 libxdo3 libappindicator3-1 xdg-utils
+
+Use the .deb package for a system-wide installation, or keep this directory
+when using the portable archive.
 INSTALL
 
 TAR_PATH="$DIST_DIR/$PACKAGE_NAME.tar.gz"
@@ -67,10 +78,10 @@ Section: net
 Priority: optional
 Architecture: $PACKAGE_ARCH
 Maintainer: ClipIt maintainers <diomchen@users.noreply.github.com>
-Depends: libc6 (>= 2.35), libssl3 | libssl3t64
+Depends: libc6 (>= 2.35), libssl3 | libssl3t64, libgtk-3-0, libxdo3, libappindicator3-1 | libayatana-appindicator3-1, xdg-utils
 Description: Small, fast LAN file transfer
  ClipIt transfers files directly between trusted devices on a local network.
- The Ubuntu package provides the command-line receiver and sender.
+ The Ubuntu package provides a tray receiver, Nautilus integration, and CLI sender.
 CONTROL
 
 DEB_PATH="$DIST_DIR/$PACKAGE_NAME.deb"

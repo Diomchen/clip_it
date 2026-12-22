@@ -67,19 +67,29 @@ MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin" ./scripts/package-macos
 
 ### Ubuntu Linux（x86_64）
 
-在 Ubuntu x86_64 上使用 [package-linux.sh](../scripts/package-linux.sh) 生成 `.deb` 和便携式 `.tar.gz`：
+在 Ubuntu x86_64 上使用 [package-linux.sh](../scripts/package-linux.sh) 生成 `.deb` 和便携式 `.tar.gz`。构建托盘和 AppIndicator 后端前先安装系统开发包：
 
 ```bash
+sudo apt install libgtk-3-dev libxdo-dev libappindicator3-dev
 ./scripts/package-linux.sh
 ```
 
 脚本会构建 `x86_64-unknown-linux-gnu` 发布版本，并生成：
 
-- `dist/ClipIt-<版本>-linux-x86_64.deb`：安装到 `/usr/bin/clip-it`，依赖 Ubuntu 的 `libc6` 和 OpenSSL 运行库；
+- `dist/ClipIt-<版本>-linux-x86_64.deb`：安装到 `/usr/bin/clip-it`，依赖 Ubuntu 的 `libc6`、OpenSSL、GTK 3、libxdo、AppIndicator 运行库以及 `xdg-utils`；
 - `dist/ClipIt-<版本>-linux-x86_64.tar.gz`：解压即可运行的便携包；
 - 两个包各自对应的 `.sha256` 校验文件。
 
-Linux 版本当前是命令行接收/发送程序，不安装系统托盘、文件管理器右键菜单或登录启动项。直接运行 `clip-it` 会启动接收服务，也可以使用 `clip-it send` 主动发送文件。
+Linux 桌面版与 Windows/macOS 保持相同的默认使用方式：在 GNOME/KDE 等有图形会话时，直接运行 `clip-it` 会启动托盘、后台接收服务、文件管理器集成和登录自启动；在终端或 SSH 中没有图形会话时，会自动退回同一个接收服务的无界面模式。`clip-it serve` 始终是无界面模式，`clip-it --tray` 用于显式启动托盘。
+
+Ubuntu GNOME 的 AppIndicator 扩展不是程序本身能随 `.deb` 安装的系统组件，需要在目标系统启用：
+
+```bash
+sudo apt install gnome-shell-extension-appindicator
+gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com
+```
+
+Linux 集成使用 XDG Autostart 和 Nautilus Scripts：右键菜单位于 `Scripts → 使用 ClipIt 发送`，不会安装 Nautilus 版本绑定的原生扩展，因此跨 Ubuntu 版本更稳定。文件剪贴板自动发送在 X11 和 Wayland 会话中都使用 `clipboard-rs`；没有可用剪贴板会话时只禁用该项，不影响普通收发。
 
 ## GitHub Actions
 

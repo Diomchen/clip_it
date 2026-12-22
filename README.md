@@ -25,16 +25,16 @@
 
 - **Windows 11（x64）**：把 `.exe` 放到固定目录，双击运行。
 - **macOS（Apple Silicon 和 Intel）**：打开 `.dmg`，将 ClipIt 拖到「应用程序」并打开。
-- **Ubuntu Linux（x86_64）**：下载 `.deb` 后运行 `sudo apt install ./ClipIt-<版本>-linux-x86_64.deb`；也可以解压 `.tar.gz` 后直接运行 `./clip-it`。Linux 版本通过命令行运行，不提供系统托盘和右键菜单。
+- **Ubuntu Linux（x86_64）**：下载 `.deb` 后运行 `sudo apt install ./ClipIt-<版本>-linux-x86_64.deb`；也可以解压 `.tar.gz` 后直接运行 `./clip-it`。在 GNOME 桌面里会使用系统托盘、Nautilus 右键菜单和登录自启动；在终端/SSH 中则自动退回无界面接收服务。
 
-Windows 和 macOS 电脑互传时，两台电脑都要打开 ClipIt，并在接收端的系统托盘或菜单栏里确认状态为 **本机可接收**。Linux 版本直接在终端运行 `clip-it`；只发给手机时，在电脑上打开 ClipIt 即可。
+Windows、macOS 和 Ubuntu Linux 电脑互传时，两台电脑都要打开 ClipIt，并在接收端的系统托盘或菜单栏里确认状态为 **本机可接收**。Ubuntu GNOME 如果看不到托盘图标，请安装并启用 AppIndicator 扩展后重新登录：`sudo apt install gnome-shell-extension-appindicator`，然后运行 `gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com`。在没有图形会话的终端/SSH 中运行 `clip-it` 仍会正常启动接收服务；只发给手机时，在电脑上打开 ClipIt 即可。
 
 > [!IMPORTANT]
 > 文件在设备间直接传输，**内容未加密**。请只在可信的家庭或办公网络中使用，不要在公共 Wi-Fi 上分享文件。
 
 ### 发到另一台电脑
 
-1. 选中照片、视频或整个文件夹，右键选择 **使用 ClipIt 发送**。在 Mac 的 Finder 里，这一项位于 **快速操作** 下。
+1. 选中照片、视频或整个文件夹，右键选择 **使用 ClipIt 发送**。在 Ubuntu Nautilus 里，这一项位于 **Scripts** 子菜单；在 Mac 的 Finder 里位于 **快速操作** 下。
 2. 在设备图上选中对方，核对 **发送至** 下的名称，点 **发送文件**。只有一台附近电脑时会自动选中，右键发送无需配对。
 3. 首次接收时，在另一台电脑上确认。传完后，从托盘或菜单栏点 **打开接收目录** 查看文件。
 

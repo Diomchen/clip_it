@@ -1,14 +1,14 @@
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::env;
 #[cfg(target_os = "windows")]
 use std::process::Command;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::{fs, path::PathBuf};
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 use anyhow::bail;
 
 #[cfg(target_os = "windows")]
@@ -272,7 +272,7 @@ fn services_dir() -> Result<PathBuf> {
         .join("Services"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -285,27 +285,129 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub fn install() -> Result<()> {
-    bail!("当前仅支持 Windows/macOS 文件管理器集成")
+    let executable = env::current_exe().context("无法确定 ClipIt 可执行文件路径")?;
+    let script_path = nautilus_script_path()?;
+    let parent = script_path.parent().context("Nautilus 脚本路径无效")?;
+    fs::create_dir_all(parent).context("创建 Nautilus Scripts 目录失败")?;
+    let script = format!(
+        "#!/bin/sh\nexec {} pick \"$@\"\n",
+        shell_quote(executable.to_string_lossy().as_ref())
+    );
+    fs::write(&script_path, script).context("写入 Nautilus 右键菜单脚本失败")?;
+    let mut permissions = fs::metadata(&script_path)?.permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script_path, permissions).context("设置 Nautilus 右键菜单脚本权限失败")?;
+    println!("已安装 Nautilus 右键菜单：Scripts → 使用 ClipIt 发送。");
+    Ok(())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub fn remove() -> Result<()> {
-    bail!("当前仅支持 Windows/macOS 文件管理器集成")
+    let script_path = nautilus_script_path()?;
+    if script_path.exists() {
+        fs::remove_file(&script_path).context("移除 Nautilus 右键菜单脚本失败")?;
+    }
+    println!("已移除 Nautilus 右键菜单。");
+    Ok(())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub fn startup_install() -> Result<()> {
-    bail!("当前仅支持 Windows/macOS 登录启动")
+    let executable = env::current_exe().context("无法确定 ClipIt 可执行文件路径")?;
+    let path = autostart_path()?;
+    let parent = path.parent().context("XDG Autostart 路径无效")?;
+    fs::create_dir_all(parent).context("创建 XDG Autostart 目录失败")?;
+    let executable = desktop_quote(executable.to_string_lossy().as_ref());
+    let desktop_entry = format!(
+        "[Desktop Entry]\nType=Application\nName=ClipIt\nComment=LAN file transfer\nExec={executable} --tray\nTryExec={executable}\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n",
+    );
+    fs::write(&path, desktop_entry).context("写入 Linux 登录启动项失败")?;
+    Ok(())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub fn startup_remove() -> Result<()> {
-    bail!("当前仅支持 Windows/macOS 登录启动")
+    let path = autostart_path()?;
+    if path.exists() {
+        fs::remove_file(path).context("移除 Linux 登录启动项失败")?;
+    }
+    Ok(())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn startup_enabled() -> bool {
+    autostart_path().is_ok_and(|path| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn nautilus_script_path() -> Result<PathBuf> {
+    Ok(xdg_data_home()?
+        .join("nautilus")
+        .join("scripts")
+        .join("Send with ClipIt"))
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_path() -> Result<PathBuf> {
+    Ok(xdg_config_home()?
+        .join("autostart")
+        .join("dev.clip-it.desktop"))
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_config_home() -> Result<PathBuf> {
+    Ok(env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(
+            dirs::home_dir()
+                .context("无法确定用户主目录")?
+                .join(".config"),
+        ))
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_data_home() -> Result<PathBuf> {
+    Ok(env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(
+            dirs::home_dir()
+                .context("无法确定用户主目录")?
+                .join(".local")
+                .join("share"),
+        ))
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('\"', "\\\""))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn install() -> Result<()> {
+    anyhow::bail!("当前平台不支持文件管理器集成")
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn remove() -> Result<()> {
+    anyhow::bail!("当前平台不支持文件管理器集成")
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn startup_install() -> Result<()> {
+    anyhow::bail!("当前平台不支持登录启动")
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn startup_remove() -> Result<()> {
+    anyhow::bail!("当前平台不支持登录启动")
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn startup_enabled() -> bool {
     false
 }
@@ -323,4 +425,25 @@ pub fn set_startup(config_dir: &std::path::Path, enabled: bool) -> Result<()> {
         std::fs::write(disabled, [])?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_paths_for_nautilus_and_autostart() {
+        assert_eq!(
+            shell_quote("/tmp/Clip It's/clip-it"),
+            "'/tmp/Clip It'\\''s/clip-it'"
+        );
+        assert_eq!(
+            desktop_quote("/tmp/Clip It/clip-it"),
+            "\"/tmp/Clip It/clip-it\""
+        );
+        assert_eq!(
+            desktop_quote(r#"/tmp/Clip\It/clip"it"#),
+            "\"/tmp/Clip\\\\It/clip\\\"it\""
+        );
+    }
 }

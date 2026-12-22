@@ -38,7 +38,13 @@ pub fn acquire_instance() -> Result<TcpListener> {
 }
 
 pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    // GTK/Winit panics when no display backend is available. Convert that
+    // startup failure into an error so Linux can keep the receiver alive in
+    // headless mode instead of losing file transfers.
+    let event_loop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        EventLoopBuilder::<UserEvent>::with_user_event().build()
+    }))
+    .map_err(|_| anyhow::anyhow!("无法初始化图形会话"))?;
     let proxy = event_loop.create_proxy();
     MenuEvent::set_event_handler(Some(move |event| {
         let _ = proxy.send_event(UserEvent::Menu(event));
@@ -66,10 +72,24 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
         &quit,
     ])?;
 
+    // Build the icon before starting the managed receiver. If AppIndicator or
+    // the desktop tray is unavailable, the caller can fall back to `serve`
+    // without briefly creating an orphaned service.
+    let initial_tray_icon = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        TrayIconBuilder::new()
+            .with_menu(Box::new(menu.clone()))
+            .with_tooltip("ClipIt - 局域网文件传输")
+            .with_icon_as_template(cfg!(target_os = "macos"))
+            .with_icon(tray_icon_image())
+            .build()
+    }))
+    .map_err(|_| anyhow::anyhow!("创建托盘图标时图形后端异常退出"))?
+    .context("创建 ClipIt 托盘图标失败")?;
+
     let mut service = Service::default();
     let mut current_config = config;
     service.start(&mut current_config, &status);
-    let mut tray_icon: Option<TrayIcon> = None;
+    let mut tray_icon: Option<TrayIcon> = Some(initial_tray_icon);
     let mut available_update: Option<UpdateInfo> = None;
     let mut update_busy = true;
     let mut startup_check = true;
@@ -84,19 +104,6 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 check_for_update(update_proxy.clone());
-                match TrayIconBuilder::new()
-                    .with_menu(Box::new(menu.clone()))
-                    .with_tooltip("ClipIt - 局域网文件传输")
-                    .with_icon_as_template(cfg!(target_os = "macos"))
-                    .with_icon(tray_icon_image())
-                    .build()
-                {
-                    Ok(icon) => tray_icon = Some(icon),
-                    Err(error) => {
-                        eprintln!("创建 ClipIt 托盘图标失败: {error}");
-                        *control_flow = ControlFlow::Exit;
-                    }
-                }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 next_health_check = Instant::now() + Duration::from_secs(2);
@@ -431,5 +438,11 @@ fn open_path(path: &std::path::Path) -> Result<()> {
 #[cfg(target_os = "windows")]
 fn open_path(path: &std::path::Path) -> Result<()> {
     Command::new("explorer").arg(path).spawn()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_path(path: &std::path::Path) -> Result<()> {
+    Command::new("xdg-open").arg(path).spawn()?;
     Ok(())
 }

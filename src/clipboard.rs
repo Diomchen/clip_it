@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use anyhow::bail;
 
 use crate::config::AppConfig;
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod desktop {
     use std::{
         collections::{HashSet, VecDeque},
@@ -53,7 +53,7 @@ mod desktop {
                     .get_files()
                     .unwrap_or_default()
                     .into_iter()
-                    .map(PathBuf::from)
+                    .filter_map(clipboard_path)
                     .filter(|path| path.exists())
                     .collect::<Vec<_>>();
                 if paths.is_empty() {
@@ -86,6 +86,11 @@ mod desktop {
     }
 
     pub(super) fn start(mut config: AppConfig, bridge: ClipboardBridge) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
+            anyhow::bail!("当前没有图形剪贴板会话");
+        }
+
         let (sender, mut receiver) = mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("clip-it-clipboard".into())
@@ -204,6 +209,16 @@ mod desktop {
         entries.push_back((fingerprint, now));
     }
 
+    fn clipboard_path(value: String) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            if value.starts_with("file://") {
+                return url::Url::parse(&value).ok()?.to_file_path().ok();
+            }
+        }
+        Some(PathBuf::from(value))
+    }
+
     fn files_fingerprint(paths: &[PathBuf]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"files\0");
@@ -228,12 +243,25 @@ mod desktop {
             assert!(should_skip(&state, first));
             assert!(should_skip(&state, second));
         }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn converts_file_uris_from_linux_clipboards() {
+            assert_eq!(
+                clipboard_path("file:///tmp/a%20b.txt".into()),
+                Some(PathBuf::from("/tmp/a b.txt"))
+            );
+            assert_eq!(
+                clipboard_path("/tmp/plain.txt".into()),
+                Some(PathBuf::from("/tmp/plain.txt"))
+            );
+        }
     }
 }
 
 #[derive(Clone, Default)]
 pub struct ClipboardBridge {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     state: std::sync::Arc<std::sync::Mutex<desktop::ClipboardState>>,
 }
 
@@ -243,9 +271,9 @@ impl ClipboardBridge {
     }
 
     pub fn apply_files(&self, paths: &[PathBuf]) -> Result<()> {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         return desktop::apply_files(self, paths);
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = paths;
             bail!("当前平台不支持剪贴板同步")
@@ -254,9 +282,9 @@ impl ClipboardBridge {
 }
 
 pub fn start(config: AppConfig, bridge: ClipboardBridge) -> Result<()> {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     return desktop::start(config, bridge);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (config, bridge);
         bail!("当前平台不支持剪贴板同步")

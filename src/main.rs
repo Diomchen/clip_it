@@ -9,7 +9,7 @@ mod picker;
 mod protocol;
 mod settings_ui;
 mod transfer;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod tray;
 mod update;
 #[cfg(target_os = "windows")]
@@ -29,6 +29,9 @@ use crate::{
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Start the tray application explicitly instead of the default mode.
+    #[arg(long)]
+    tray: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -146,9 +149,13 @@ enum UpdateAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.tray && cli.command.is_some() {
+        return Err(anyhow::anyhow!("--tray 只能与默认启动一起使用"));
+    }
     let config = AppConfig::load_or_create()?;
 
     match cli.command {
+        None if cli.tray => run_tray(config, cfg!(target_os = "linux")).await?,
         None => run_default(config).await?,
         Some(Command::Serve { receive_policy }) => {
             let policy = receive_policy.unwrap_or(config.settings.receive_policy);
@@ -312,26 +319,76 @@ async fn serve(mut config: AppConfig, mut policy: ReceivePolicy) -> Result<()> {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn run_tray(config: AppConfig, fallback_to_headless: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if !has_graphical_session() {
+        if !fallback_to_headless {
+            return Err(anyhow::anyhow!(
+                "没有可用的图形会话；请在 GNOME 桌面中运行 `clip-it --tray`，或直接运行 `clip-it serve`"
+            ));
+        }
+        let policy = config.settings.receive_policy;
+        return serve(config, policy).await;
+    }
+
+    let fallback_config = config.clone();
+    let guard = tray::acquire_instance()?;
+    if let Err(error) = integration::install() {
+        eprintln!("安装文件右键菜单失败: {error:#}");
+    }
+    if !config.config_dir.join("startup-disabled").exists()
+        && let Err(error) = integration::startup_install()
+    {
+        eprintln!("启用登录启动失败: {error:#}");
+    }
+    // Integration prints status messages, so keep the console handles valid
+    // until it finishes. Detaching earlier makes release builds abort when
+    // println! writes to an invalid Windows console handle.
+    #[cfg(target_os = "windows")]
+    detach_windows_console();
+
+    match tray::run(config, guard) {
+        Ok(()) => Ok(()),
+        Err(error) if fallback_to_headless && cfg!(target_os = "linux") => {
+            eprintln!(
+                "创建 Linux 托盘失败，继续以无界面接收服务运行（仍可正常收发文件）: {error:#}"
+            );
+            let policy = fallback_config.settings.receive_policy;
+            serve(fallback_config, policy).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_graphical_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+async fn run_tray(_config: AppConfig, _fallback_to_headless: bool) -> Result<()> {
+    Err(anyhow::anyhow!(
+        "当前平台不支持系统托盘；请运行 `clip-it serve`"
+    ))
+}
+
 async fn run_default(config: AppConfig) -> Result<()> {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        let guard = tray::acquire_instance()?;
-        if let Err(error) = integration::install() {
-            eprintln!("安装文件右键菜单失败: {error:#}");
-        }
-        if !config.config_dir.join("startup-disabled").exists()
-            && let Err(error) = integration::startup_install()
-        {
-            eprintln!("启用登录启动失败: {error:#}");
-        }
-        // Integration prints status messages, so keep the console handles valid
-        // until it finishes. Detaching earlier makes release builds abort when
-        // println! writes to an invalid Windows console handle.
-        #[cfg(target_os = "windows")]
-        detach_windows_console();
-        tray::run(config, guard)
+        run_tray(config, false).await
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        // A terminal/SSH invocation must remain useful even without GTK or a
+        // desktop session. The receiver is the same service used by the tray.
+        if !has_graphical_session() {
+            let policy = config.settings.receive_policy;
+            return serve(config, policy).await;
+        }
+        run_tray(config, true).await
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let policy = config.settings.receive_policy;
         serve(config, policy).await
