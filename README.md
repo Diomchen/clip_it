@@ -3,12 +3,12 @@
 </h1>
 
 <p align="center">
-  <strong>Windows 和 Mac 在局域网内直接互传文件。</strong><br>
+  <strong>Windows、Mac 和 Ubuntu Linux 在局域网内直接互传文件。</strong><br>
   不用账号或网盘，整个文件夹也能传。手机扫码下载，无需安装 App。
 </p>
 
 <p align="center">
-  <a href="https://github.com/Diomchen/clip_it/releases/latest"><img src="docs/images/download.png" width="264" alt="下载 ClipIt 桌面版（Windows、macOS）"></a>
+  <a href="https://github.com/Diomchen/clip_it/releases/latest"><img src="docs/images/download.png" width="264" alt="下载 ClipIt（Windows、macOS、Ubuntu Linux）"></a>
 </p>
 
 <p align="center">
@@ -25,8 +25,9 @@
 
 - **Windows 11（x64）**：把 `.exe` 放到固定目录，双击运行。
 - **macOS（Apple Silicon 和 Intel）**：打开 `.dmg`，将 ClipIt 拖到「应用程序」并打开。
+- **Ubuntu Linux（x86_64）**：下载 `.deb` 后运行 `sudo apt install ./ClipIt-<版本>-linux-x86_64.deb`；也可以解压 `.tar.gz` 后直接运行 `./clip-it`。Linux 版本通过命令行运行，不提供系统托盘和右键菜单。
 
-电脑互传时，两台电脑都要打开 ClipIt。在接收端的系统托盘或菜单栏里确认状态为 **本机可接收**。只发给手机时，在电脑上打开 ClipIt 即可。
+Windows 和 macOS 电脑互传时，两台电脑都要打开 ClipIt，并在接收端的系统托盘或菜单栏里确认状态为 **本机可接收**。Linux 版本直接在终端运行 `clip-it`；只发给手机时，在电脑上打开 ClipIt 即可。
 
 > [!IMPORTANT]
 > 文件在设备间直接传输，**内容未加密**。请只在可信的家庭或办公网络中使用，不要在公共 Wi-Fi 上分享文件。

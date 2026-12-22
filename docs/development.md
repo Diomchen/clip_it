@@ -13,7 +13,7 @@ cargo build --locked
 cargo build --release --locked
 ```
 
-发布程序位于 `target/release/clip-it.exe`（Windows）或 `target/release/clip-it`（macOS）。右键菜单会记录可执行文件的绝对路径，正式注册前请将程序放到固定位置。
+发布程序位于 `target/release/clip-it.exe`（Windows）或 `target/release/clip-it`（macOS、Linux）。Windows 和 macOS 的右键菜单会记录可执行文件的绝对路径，正式注册前请将程序放到固定位置。
 
 ## 验证
 
@@ -65,6 +65,22 @@ MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin" ./scripts/package-macos
 
 未配置证书的 EXE 不带 Authenticode 签名。
 
+### Ubuntu Linux（x86_64）
+
+在 Ubuntu x86_64 上使用 [package-linux.sh](../scripts/package-linux.sh) 生成 `.deb` 和便携式 `.tar.gz`：
+
+```bash
+./scripts/package-linux.sh
+```
+
+脚本会构建 `x86_64-unknown-linux-gnu` 发布版本，并生成：
+
+- `dist/ClipIt-<版本>-linux-x86_64.deb`：安装到 `/usr/bin/clip-it`，依赖 Ubuntu 的 `libc6` 和 OpenSSL 运行库；
+- `dist/ClipIt-<版本>-linux-x86_64.tar.gz`：解压即可运行的便携包；
+- 两个包各自对应的 `.sha256` 校验文件。
+
+Linux 版本当前是命令行接收/发送程序，不安装系统托盘、文件管理器右键菜单或登录启动项。直接运行 `clip-it` 会启动接收服务，也可以使用 `clip-it send` 主动发送文件。
+
 ## GitHub Actions
 
 [CI and packages](../.github/workflows/release.yml) 根据触发方式决定执行范围：
@@ -72,8 +88,8 @@ MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin" ./scripts/package-macos
 | 触发方式 | 运行内容 |
 | --- | --- |
 | Pull Request | Rust 格式检查，Linux、Windows、macOS 原生测试与 Clippy，以及 Linux 上的 Chrome 面板测试 |
-| 推送 `main` 或手动运行 | 上述检查通过后构建 Windows x86_64 和 macOS 通用包，保存为 Actions artifacts |
-| 推送 `v*` 标签 | 额外核对 `Cargo.toml` 版本，构建安装包、生成并签名更新清单，创建 GitHub Release |
+| 推送 `main` 或手动运行 | 上述检查通过后构建 Windows x86_64、macOS 通用包和 Ubuntu Linux x86_64 包，保存为 Actions artifacts |
+| 推送 `v*` 标签 | 额外核对 `Cargo.toml` 版本，构建三平台安装包、生成并签名更新清单，创建 GitHub Release |
 
 macOS 检查和打包默认使用 `macos-26-intel`。如果该队列长时间拿不到构建机，可在仓库 **Settings → Secrets and variables → Actions → Variables** 中将 `MACOS_USE_ARM64` 设为 `true`，重新运行整个工作流，改用 `macos-26`。删除变量即可恢复默认值。两种构建机都要生成并校验同时含 `arm64` 和 `x86_64` 的通用程序。
 
