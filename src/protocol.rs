@@ -8,6 +8,7 @@ pub const DISCOVERY_PORT: u16 = 42_489;
 pub const TRANSFER_PORT: u16 = 42_490;
 pub const TRAY_INSTANCE_PORT: u16 = 42_491;
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
 pub fn default_device_emoji() -> String {
     "📋".into()
@@ -19,6 +20,7 @@ pub enum Request {
     FileTransfer(Manifest),
     FileChunk(FileChunk),
     CompleteTransfer(CompleteTransfer),
+    ClipboardText(ClipboardText),
     Ping(Ping),
     Connection(ConnectionUpdate),
     Benchmark(BenchmarkRequest),
@@ -126,6 +128,14 @@ pub struct CompleteTransfer {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardText {
+    pub version: u16,
+    pub sender: SenderIdentity,
+    pub event_id: Uuid,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchmarkRequest {
     pub version: u16,
     pub sender: SenderIdentity,
@@ -193,6 +203,25 @@ mod tests {
             serde_json::to_string(&Platform::Windows).unwrap(),
             r#""windows""#
         );
+    }
+
+    #[test]
+    fn clipboard_text_request_round_trips() {
+        let request = Request::ClipboardText(ClipboardText {
+            version: PROTOCOL_VERSION,
+            sender: SenderIdentity {
+                id: Uuid::new_v4(),
+                name: "Linux Sender".into(),
+            },
+            event_id: Uuid::new_v4(),
+            text: "你好，ClipIt\ntext".into(),
+        });
+        let encoded = serde_json::to_vec(&request).unwrap();
+        let decoded: Request = serde_json::from_slice(&encoded).unwrap();
+        let Request::ClipboardText(decoded) = decoded else {
+            panic!("expected clipboard text request");
+        };
+        assert_eq!(decoded.text, "你好，ClipIt\ntext");
     }
 
     #[test]

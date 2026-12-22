@@ -18,9 +18,10 @@ and ports.
   a LAN benchmark command, and live device status.
 - Version 0.5 adds signed automatic updates and a native Windows 11 top-level
   `IExplorerCommand` menu; do not introduce a bundled browser runtime.
-- Version 0.7 focuses on file transfer. No input capture, remote controls,
-  text clipboard or raw bitmap sync. The optional file watcher only sends
-  to mutually paired, reachable devices. Pairing and receive trust differ.
+- Version 0.7 focused on file transfer. Current desktop clipboard sync supports
+  plain text, files and folders; there is no input capture, remote control or raw
+  bitmap sync. The optional clipboard watcher only sends to mutually paired,
+  reachable devices. Pairing and receive trust differ.
 - `panel` shares assets and HTTP helpers across settings, picker, confirmation
   and phone download pages. Only the token-protected phone share is LAN-facing.
 - The tray supervises its own receiver. Never advertise before binding TCP;

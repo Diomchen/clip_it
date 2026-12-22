@@ -298,7 +298,7 @@ async fn serve(mut config: AppConfig, mut policy: ReceivePolicy) -> Result<()> {
     if config.settings.clipboard_sync
         && let Err(error) = clipboard::start(config.clone(), clipboard.clone())
     {
-        eprintln!("自动文件同步不可用，仍可手动发送: {error:#}");
+        eprintln!("自动剪贴板同步不可用，仍可手动发送文件: {error:#}");
     }
     // Keep the listener, in-flight chunks and confirmations alive across
     // profile/policy edits. Only a port or watcher change needs a new child.

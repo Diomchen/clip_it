@@ -26,9 +26,9 @@ use crate::{
     },
     confirmation::{self, Decision, IncomingSummary},
     protocol::{
-        BenchmarkRequest, ChunkRange, CompleteTransfer, ConnectionUpdate, EntryKind, FileChunk,
-        FileEntry, MAX_MANIFEST_BYTES, Manifest, PROTOCOL_VERSION, Ping, Pong, Request, Response,
-        SenderIdentity, TransferIntent,
+        BenchmarkRequest, ChunkRange, ClipboardText, CompleteTransfer, ConnectionUpdate, EntryKind,
+        FileChunk, FileEntry, MAX_CLIPBOARD_TEXT_BYTES, MAX_MANIFEST_BYTES, Manifest,
+        PROTOCOL_VERSION, Ping, Pong, Request, Response, SenderIdentity, TransferIntent,
     },
 };
 
@@ -152,6 +152,9 @@ async fn receive_one(
             )
             .await
         }
+        Request::ClipboardText(message) => {
+            receive_clipboard_text(stream, peer, devices, clipboard, message).await
+        }
         Request::Ping(message) => receive_ping(stream, devices, message).await,
         Request::Connection(message) => receive_connection(stream, &devices.paired, message).await,
         Request::FileChunk(chunk) => receive_file_chunk(stream, registry, chunk).await,
@@ -269,6 +272,65 @@ async fn receive_connection(
         paired_devices.remove(message.sender.id)?;
     }
     send_response(&mut stream, true, "connection updated", 0, 0).await
+}
+
+async fn receive_clipboard_text(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    devices: &DeviceStores,
+    clipboard: &ClipboardBridge,
+    message: ClipboardText,
+) -> Result<()> {
+    if message.version != PROTOCOL_VERSION {
+        send_response(&mut stream, false, "协议版本不兼容", 0, 0).await?;
+        bail!("unsupported protocol version {}", message.version);
+    }
+    if let Err(error) = validate_sender(&message.sender) {
+        send_response(&mut stream, false, &error.to_string(), 0, 0).await?;
+        return Err(error);
+    }
+    if message.event_id.is_nil() || message.text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        send_response(&mut stream, false, "剪贴板内容无效或过大", 0, 0).await?;
+        bail!("invalid clipboard text message");
+    }
+
+    let paired = match devices.paired.list() {
+        Ok(devices) => devices.iter().any(|device| device.id == message.sender.id),
+        Err(error) => {
+            send_response(&mut stream, false, "读取配对设备失败", 0, 0).await?;
+            return Err(error);
+        }
+    };
+    if !devices.clipboard_sync || !paired {
+        return send_response(&mut stream, false, "未开启文字同步或设备尚未配对", 0, 0).await;
+    }
+
+    if let Err(error) = clipboard.apply_text(&message.text) {
+        send_response(
+            &mut stream,
+            false,
+            &format!("写入系统剪贴板失败: {error}"),
+            0,
+            0,
+        )
+        .await?;
+        return Err(error);
+    }
+    send_response(
+        &mut stream,
+        true,
+        "clipboard updated",
+        0,
+        message.text.len() as u64,
+    )
+    .await?;
+    println!(
+        "已同步来自 {} ({}) 的文本剪贴板（{} 字节）",
+        message.sender.name,
+        peer,
+        message.text.len()
+    );
+    Ok(())
 }
 
 async fn receive_files(
@@ -661,6 +723,39 @@ pub async fn send_paths(
     sender: &Identity,
 ) -> Result<TransferReceipt> {
     send_paths_with_intent(target, paths, sender, TransferIntent::Manual).await
+}
+
+pub async fn send_clipboard_text(
+    target: SocketAddr,
+    text: &str,
+    event_id: Uuid,
+    sender: &Identity,
+) -> Result<()> {
+    if event_id.is_nil() {
+        bail!("剪贴板事件 ID 无效");
+    }
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        bail!("文本剪贴板超过 1 MiB 限制");
+    }
+    let mut stream = connect(target).await?;
+    stream.set_nodelay(true)?;
+    write_json(
+        &mut stream,
+        &Request::ClipboardText(ClipboardText {
+            version: PROTOCOL_VERSION,
+            sender: sender_identity(sender),
+            event_id,
+            text: text.to_owned(),
+        }),
+    )
+    .await?;
+    let response: Response = time::timeout(Duration::from_secs(10), read_json(&mut stream))
+        .await
+        .context("等待文字剪贴板同步确认超时")??;
+    if !response.ok {
+        bail!("接收端拒绝文字剪贴板同步: {}", response.message);
+    }
+    Ok(())
 }
 
 pub async fn set_peer_connection(

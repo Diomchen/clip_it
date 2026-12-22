@@ -89,7 +89,7 @@ sudo apt install gnome-shell-extension-appindicator
 gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com
 ```
 
-Linux 集成使用 XDG Autostart 和 Nautilus Scripts：右键菜单位于 `Scripts → 使用 ClipIt 发送`，不会安装 Nautilus 版本绑定的原生扩展，因此跨 Ubuntu 版本更稳定。文件剪贴板自动发送在 X11 和 Wayland 会话中都使用 `clipboard-rs`；没有可用剪贴板会话时只禁用该项，不影响普通收发。
+Linux 集成使用 XDG Autostart 和 Nautilus Scripts：右键菜单位于 `Scripts → 使用 ClipIt 发送`，不会安装 Nautilus 版本绑定的原生扩展，因此跨 Ubuntu 版本更稳定。剪贴板自动发送（纯文本、文件和文件夹）在 X11 和 Wayland 会话中都使用 `clipboard-rs`；没有可用剪贴板会话时只禁用该项，不影响普通收发。
 
 ## GitHub Actions
 

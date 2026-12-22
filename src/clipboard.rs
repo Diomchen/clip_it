@@ -21,10 +21,13 @@ mod desktop {
         ContentFormat,
     };
     use tokio::sync::mpsc;
+    use uuid::Uuid;
 
     use crate::{
-        config::AppConfig, discovery::Discovery, protocol::TransferIntent,
-        transfer::send_paths_with_intent,
+        config::AppConfig,
+        discovery::Discovery,
+        protocol::TransferIntent,
+        transfer::{send_clipboard_text, send_paths_with_intent},
     };
 
     use super::ClipboardBridge;
@@ -39,10 +42,16 @@ mod desktop {
         recent_remote: VecDeque<([u8; 32], Instant)>,
     }
 
+    #[derive(Clone, Debug)]
+    enum LocalClipboardEvent {
+        Text { event_id: Uuid, text: String },
+        Files { paths: Vec<PathBuf> },
+    }
+
     struct Handler {
         context: ClipboardContext,
         state: Arc<Mutex<ClipboardState>>,
-        sender: mpsc::UnboundedSender<Vec<PathBuf>>,
+        sender: mpsc::UnboundedSender<LocalClipboardEvent>,
     }
 
     impl ClipboardHandler for Handler {
@@ -63,19 +72,34 @@ mod desktop {
                 if should_skip(&self.state, fingerprint) {
                     return;
                 }
-                let _ = self.sender.send(paths);
+                let _ = self.sender.send(LocalClipboardEvent::Files { paths });
+                return;
+            }
+
+            if self.context.has(ContentFormat::Text)
+                && let Ok(text) = self.context.get_text()
+                && !text.is_empty()
+            {
+                let fingerprint = text_fingerprint(&text);
+                if should_skip(&self.state, fingerprint) {
+                    return;
+                }
+                let _ = self.sender.send(LocalClipboardEvent::Text {
+                    event_id: Uuid::new_v4(),
+                    text,
+                });
             }
         }
     }
 
-    fn watch_files(
-        sender: mpsc::UnboundedSender<Vec<PathBuf>>,
+    fn watch_clipboard(
+        sender: mpsc::UnboundedSender<LocalClipboardEvent>,
         state: Arc<Mutex<ClipboardState>>,
     ) -> Result<()> {
         let context = ClipboardContext::new()
             .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?;
         let mut watcher = ClipboardWatcherContext::new()
-            .map_err(|error| anyhow::anyhow!("创建文件监听器失败: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("创建剪贴板监听器失败: {error}"))?;
         watcher.add_handler(Handler {
             context,
             state,
@@ -96,17 +120,23 @@ mod desktop {
             .name("clip-it-clipboard".into())
             .spawn(move || {
                 while !sender.is_closed() {
-                    if let Err(error) = watch_files(sender.clone(), Arc::clone(&bridge.state)) {
-                        eprintln!("{error:#}，稍后重试文件监听");
+                    if let Err(error) = watch_clipboard(sender.clone(), Arc::clone(&bridge.state)) {
+                        eprintln!("{error:#}，稍后重试剪贴板监听");
                     }
                     std::thread::sleep(Duration::from_secs(5));
                 }
             })
-            .context("启动文件监听线程失败")?;
+            .context("启动剪贴板监听线程失败")?;
 
         tokio::spawn(async move {
-            while let Some(paths) = receiver.recv().await {
-                // Re-check consent before each queued copy, including after a long transfer.
+            while let Some(mut event) = receiver.recv().await {
+                // Keep only the newest clipboard event while a previous network
+                // discovery/transfer is in progress.
+                while let Ok(newer) = receiver.try_recv() {
+                    event = newer;
+                }
+                // Re-check consent before each queued copy, including after a
+                // long transfer.
                 if config.reload_settings().is_err() || !config.settings.clipboard_sync {
                     continue;
                 }
@@ -114,7 +144,7 @@ mod desktop {
                 let peers = match discovery.peers(Duration::from_millis(1400)).await {
                     Ok(peers) => peers,
                     Err(error) => {
-                        eprintln!("自动传输文件时发现设备失败: {error:#}");
+                        eprintln!("自动同步剪贴板时发现设备失败: {error:#}");
                         continue;
                     }
                 };
@@ -131,25 +161,39 @@ mod desktop {
                         continue;
                     }
                     let identity = config.identity.clone();
-                    let paths = paths.clone();
+                    let event = event.clone();
                     sends.spawn(async move {
-                        if let Err(error) = send_paths_with_intent(
-                            peer.addr,
-                            &paths,
-                            &identity,
-                            TransferIntent::Clipboard,
-                        )
-                        .await
-                        {
-                            eprintln!("自动传输文件到 {} 失败: {error:#}", peer.name);
+                        let result = match event {
+                            LocalClipboardEvent::Text { event_id, text } => {
+                                send_clipboard_text(peer.addr, &text, event_id, &identity).await
+                            }
+                            LocalClipboardEvent::Files { paths } => send_paths_with_intent(
+                                peer.addr,
+                                &paths,
+                                &identity,
+                                TransferIntent::Clipboard,
+                            )
+                            .await
+                            .map(|_| ()),
+                        };
+                        if let Err(error) = result {
+                            eprintln!("自动同步剪贴板到 {} 失败: {error:#}", peer.name);
                         }
                     });
                 }
-                // Don't run overlapping sessions for repeated copies of the same file.
+                // Don't run overlapping sessions for repeated clipboard changes.
                 while sends.join_next().await.is_some() {}
             }
         });
         Ok(())
+    }
+
+    pub(super) fn apply_text(bridge: &ClipboardBridge, text: &str) -> Result<()> {
+        mark_remote(&bridge.state, text_fingerprint(text));
+        ClipboardContext::new()
+            .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
+            .set_text(text.to_owned())
+            .map_err(|error| anyhow::anyhow!("写入远端文本剪贴板失败: {error}"))
     }
 
     pub(super) fn apply_files(bridge: &ClipboardBridge, paths: &[PathBuf]) -> Result<()> {
@@ -219,6 +263,13 @@ mod desktop {
         Some(PathBuf::from(value))
     }
 
+    fn text_fingerprint(text: &str) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"text\0");
+        hasher.update(text.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
     fn files_fingerprint(paths: &[PathBuf]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"files\0");
@@ -234,10 +285,19 @@ mod desktop {
         use super::*;
 
         #[test]
+        fn fingerprints_include_clipboard_kind_and_content() {
+            assert_ne!(text_fingerprint("a"), text_fingerprint("b"));
+            assert_ne!(
+                text_fingerprint("/tmp/a"),
+                files_fingerprint(&[PathBuf::from("/tmp/a")])
+            );
+        }
+
+        #[test]
         fn suppresses_multiple_remote_echoes() {
             let state = Arc::new(Mutex::new(ClipboardState::default()));
-            let first = files_fingerprint(&[PathBuf::from("first")]);
-            let second = files_fingerprint(&[PathBuf::from("second")]);
+            let first = text_fingerprint("first remote value");
+            let second = text_fingerprint("second remote value");
             mark_remote(&state, first);
             mark_remote(&state, second);
             assert!(should_skip(&state, first));
@@ -268,6 +328,16 @@ pub struct ClipboardBridge {
 impl ClipboardBridge {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn apply_text(&self, text: &str) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        return desktop::apply_text(self, text);
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = text;
+            bail!("当前平台不支持剪贴板同步")
+        }
     }
 
     pub fn apply_files(&self, paths: &[PathBuf]) -> Result<()> {
