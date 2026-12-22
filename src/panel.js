@@ -242,7 +242,7 @@ async function refresh() {
     current = settings ? data.devices : data.peers;
     if (!settings) {
       sending = data.sending;
-      if (data.phone) $('#downloads').textContent = `已下载 ${data.phone.downloads} 次`;
+      if (data.phone) $('#downloads').textContent = `已下载 ${data.phone.downloads} 次 · 已接收 ${data.phone.uploads} 个文件`;
     }
     // Never redirect a pending send to a different machine when discovery reorders
     // or evicts peers. A vanished target stays offline until the user switches.

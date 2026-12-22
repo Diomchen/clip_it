@@ -309,6 +309,38 @@ fn disabling_clipboard_sync_rejects_text_before_touching_clipboard() {
 }
 
 #[test]
+fn disabling_clipboard_sync_rejects_images_before_reading_body() {
+    let mut fixture = Fixture::new();
+    let (_, stream) = fixture.start_receiver();
+    let reply = exchange(
+        stream,
+        serde_json::json!({"type":"clipboard_image","data":{
+            "version":4, "sender":{"id":Uuid::new_v4(),"name":"Sender"},
+            "event_id":Uuid::new_v4(), "width":2, "height":2, "bytes":12,
+            "digest":"a".repeat(64)
+        }}),
+    );
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["message"], "未开启剪贴板同步或设备尚未配对");
+}
+
+#[test]
+fn invalid_clipboard_image_metadata_is_rejected() {
+    let mut fixture = Fixture::new();
+    let (_, stream) = fixture.start_receiver();
+    let reply = exchange(
+        stream,
+        serde_json::json!({"type":"clipboard_image","data":{
+            "version":4, "sender":{"id":Uuid::new_v4(),"name":"Sender"},
+            "event_id":Uuid::new_v4(), "width":0, "height":0, "bytes":12,
+            "digest":"a".repeat(64)
+        }}),
+    );
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["message"], "图片剪贴板内容无效或过大");
+}
+
+#[test]
 fn disabling_file_sync_rejects_clipboard_manifests_before_writing_files() {
     let mut fixture = Fixture::new();
     let (_, stream) = fixture.start_receiver();

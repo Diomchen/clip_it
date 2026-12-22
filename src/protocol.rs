@@ -9,6 +9,9 @@ pub const TRANSFER_PORT: u16 = 42_490;
 pub const TRAY_INSTANCE_PORT: u16 = 42_491;
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 40_000_000;
+pub const MAX_CLIPBOARD_IMAGE_DIMENSION: u32 = 16_384;
 
 pub fn default_device_emoji() -> String {
     "📋".into()
@@ -21,6 +24,7 @@ pub enum Request {
     FileChunk(FileChunk),
     CompleteTransfer(CompleteTransfer),
     ClipboardText(ClipboardText),
+    ClipboardImage(ClipboardImage),
     Ping(Ping),
     Connection(ConnectionUpdate),
     Benchmark(BenchmarkRequest),
@@ -136,6 +140,19 @@ pub struct ClipboardText {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardImage {
+    pub version: u16,
+    pub sender: SenderIdentity,
+    pub event_id: Uuid,
+    pub width: u32,
+    pub height: u32,
+    /// PNG byte length. The raw PNG follows the framed JSON request.
+    pub bytes: u64,
+    /// Lowercase BLAKE3 hex digest of the raw PNG.
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchmarkRequest {
     pub version: u16,
     pub sender: SenderIdentity,
@@ -222,6 +239,31 @@ mod tests {
             panic!("expected clipboard text request");
         };
         assert_eq!(decoded.text, "你好，ClipIt\ntext");
+    }
+
+    #[test]
+    fn clipboard_image_request_round_trips() {
+        let request = Request::ClipboardImage(ClipboardImage {
+            version: PROTOCOL_VERSION,
+            sender: SenderIdentity {
+                id: Uuid::new_v4(),
+                name: "Sender".into(),
+            },
+            event_id: Uuid::new_v4(),
+            width: 1920,
+            height: 1080,
+            bytes: 123_456,
+            digest: "a".repeat(64),
+        });
+        let encoded = serde_json::to_vec(&request).unwrap();
+        let decoded: Request = serde_json::from_slice(&encoded).unwrap();
+        let Request::ClipboardImage(decoded) = decoded else {
+            panic!("expected clipboard image request");
+        };
+        assert_eq!(decoded.width, 1920);
+        assert_eq!(decoded.height, 1080);
+        assert_eq!(decoded.bytes, 123_456);
+        assert_eq!(decoded.digest.len(), 64);
     }
 
     #[test]

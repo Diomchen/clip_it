@@ -82,11 +82,13 @@ struct PeerView {
 #[derive(Serialize)]
 struct PhoneView {
     downloads: u64,
+    uploads: u64,
     zip: bool,
 }
 
 pub async fn run(paths: Vec<PathBuf>, config: AppConfig) -> Result<()> {
     let peers = Nearby::start(&config);
+    let download_dir = config.download_dir.clone();
     let identity = config.identity;
     let entries = phone::collect_entries(&paths)?;
     let payload_files = entries.len();
@@ -96,7 +98,8 @@ pub async fn run(paths: Vec<PathBuf>, config: AppConfig) -> Result<()> {
         .take(4)
         .map(|entry| entry.name.clone())
         .collect::<Vec<_>>();
-    let (phone, phone_error) = match PhoneShare::start(entries, &identity.name).await {
+    let (phone, phone_error) = match PhoneShare::start(entries, &identity.name, download_dir).await
+    {
         Ok(share) => (Some(share), None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
@@ -141,7 +144,14 @@ pub async fn run(paths: Vec<PathBuf>, config: AppConfig) -> Result<()> {
                 }
                 Ok(Err(error)) => return Err(error).context("发送控制台监听失败"),
                 Err(_) => {
-                    if idle_for(&context) > IDLE_TIMEOUT && !context.sending.load(Ordering::Relaxed) {
+                    let phone_busy = context
+                        .phone
+                        .as_ref()
+                        .is_some_and(|share| share.active_uploads() > 0);
+                    if idle_for(&context) > IDLE_TIMEOUT
+                        && !context.sending.load(Ordering::Relaxed)
+                        && !phone_busy
+                    {
                         return Ok(());
                     }
                 }
@@ -226,6 +236,7 @@ fn state_view(context: &PickerContext) -> StateView {
         peers,
         phone: context.phone.as_ref().map(|share| PhoneView {
             downloads: share.downloads(),
+            uploads: share.uploads(),
             zip: share.zip_available,
         }),
         phone_error: context.phone_error.clone(),
@@ -278,7 +289,7 @@ fn picker_page(
                 ""
             };
             format!(
-                r#"<div class="qr">{}</div><p>用同一局域网的手机扫码，逐个下载{zip_note}。</p>
+                r#"<div class="qr">{}</div><p>用同一局域网的手机扫码，逐个下载{zip_note}，也可以把手机文件上传到电脑。</p>
                 <button type="button" id="copy">复制下载链接</button><details><summary>查看链接</summary><code id="url">{}</code></details>
                 <p id="downloads"></p>"#,
                 share.qr_svg,

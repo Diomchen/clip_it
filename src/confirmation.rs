@@ -40,7 +40,7 @@ pub async fn prompt(summary: IncomingSummary<'_>) -> Result<Decision> {
 pub async fn pair(sender: &SenderIdentity, peer: SocketAddr) -> Result<bool> {
     let decision = ask(|token| {
         let content = format!(r#"<h1>允许设备配对？</h1><p>来自 {} · {}</p><code>{}</code>
-            <p>开启复制文件同步时，你复制的文件和文件夹会自动发送给这台设备。只与自己的设备配对。</p>
+            <p>开启复制同步时，你复制的文字、图片、文件和文件夹会自动发送给这台设备。只与自己的设备配对。</p>
             <div class="actions">{}{}</div>"#, html_escape(&sender.name),peer.ip(),sender.id,
             decision_form(token,"once","允许配对","primary"),decision_form(token,"reject","拒绝","danger"));
         page("设备配对",&content)

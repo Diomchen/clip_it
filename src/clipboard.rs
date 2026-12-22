@@ -18,7 +18,7 @@ mod desktop {
     use anyhow::{Context, Result};
     use clipboard_rs::{
         Clipboard, ClipboardContext, ClipboardHandler, ClipboardWatcher, ClipboardWatcherContext,
-        ContentFormat,
+        ContentFormat, RustImageData, common::RustImage,
     };
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -26,8 +26,8 @@ mod desktop {
     use crate::{
         config::AppConfig,
         discovery::Discovery,
-        protocol::TransferIntent,
-        transfer::{send_clipboard_text, send_paths_with_intent},
+        protocol::{MAX_CLIPBOARD_IMAGE_BYTES, TransferIntent},
+        transfer::{send_clipboard_image, send_clipboard_text, send_paths_with_intent},
     };
 
     use super::ClipboardBridge;
@@ -44,8 +44,19 @@ mod desktop {
 
     #[derive(Clone, Debug)]
     enum LocalClipboardEvent {
-        Text { event_id: Uuid, text: String },
-        Files { paths: Vec<PathBuf> },
+        Text {
+            event_id: Uuid,
+            text: String,
+        },
+        Image {
+            event_id: Uuid,
+            width: u32,
+            height: u32,
+            png: Arc<Vec<u8>>,
+        },
+        Files {
+            paths: Vec<PathBuf>,
+        },
     }
 
     struct Handler {
@@ -73,6 +84,40 @@ mod desktop {
                     return;
                 }
                 let _ = self.sender.send(LocalClipboardEvent::Files { paths });
+                return;
+            }
+
+            // Check images before text: browsers and chat apps often place an
+            // image alongside an HTML or text representation on the pasteboard.
+            if self.context.has(ContentFormat::Image)
+                && let Ok(image) = self.context.get_image()
+            {
+                let Ok(fingerprint) = image_fingerprint(&image) else {
+                    return;
+                };
+                if should_skip(&self.state, fingerprint) {
+                    return;
+                }
+                match image.to_png() {
+                    Ok(png) => {
+                        let bytes = png.get_bytes();
+                        if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                            eprintln!(
+                                "图片剪贴板超过 {} MiB 限制，未同步",
+                                MAX_CLIPBOARD_IMAGE_BYTES / (1024 * 1024)
+                            );
+                            return;
+                        }
+                        let (width, height) = image.get_size();
+                        let _ = self.sender.send(LocalClipboardEvent::Image {
+                            event_id: Uuid::new_v4(),
+                            width,
+                            height,
+                            png: Arc::new(bytes.to_vec()),
+                        });
+                    }
+                    Err(error) => eprintln!("编码剪贴板图片失败: {error}"),
+                }
                 return;
             }
 
@@ -167,6 +212,17 @@ mod desktop {
                             LocalClipboardEvent::Text { event_id, text } => {
                                 send_clipboard_text(peer.addr, &text, event_id, &identity).await
                             }
+                            LocalClipboardEvent::Image {
+                                event_id,
+                                width,
+                                height,
+                                png,
+                            } => {
+                                send_clipboard_image(
+                                    peer.addr, &png, width, height, event_id, &identity,
+                                )
+                                .await
+                            }
                             LocalClipboardEvent::Files { paths } => send_paths_with_intent(
                                 peer.addr,
                                 &paths,
@@ -194,6 +250,17 @@ mod desktop {
             .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
             .set_text(text.to_owned())
             .map_err(|error| anyhow::anyhow!("写入远端文本剪贴板失败: {error}"))
+    }
+
+    pub(super) fn apply_image(bridge: &ClipboardBridge, png: &[u8]) -> Result<()> {
+        let image = RustImageData::from_bytes(png)
+            .map_err(|error| anyhow::anyhow!("解析远端图片剪贴板失败: {error}"))?;
+        let fingerprint = image_fingerprint(&image)?;
+        mark_remote(&bridge.state, fingerprint);
+        ClipboardContext::new()
+            .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
+            .set_image(image)
+            .map_err(|error| anyhow::anyhow!("写入远端图片剪贴板失败: {error}"))
     }
 
     pub(super) fn apply_files(bridge: &ClipboardBridge, paths: &[PathBuf]) -> Result<()> {
@@ -270,6 +337,19 @@ mod desktop {
         *hasher.finalize().as_bytes()
     }
 
+    fn image_fingerprint(image: &RustImageData) -> Result<[u8; 32]> {
+        let (width, height) = image.get_size();
+        let rgba = image
+            .to_rgba8()
+            .map_err(|error| anyhow::anyhow!("读取图片像素失败: {error}"))?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"image\0");
+        hasher.update(&width.to_le_bytes());
+        hasher.update(&height.to_le_bytes());
+        hasher.update(rgba.as_raw());
+        Ok(*hasher.finalize().as_bytes())
+    }
+
     fn files_fingerprint(paths: &[PathBuf]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"files\0");
@@ -291,6 +371,20 @@ mod desktop {
                 text_fingerprint("/tmp/a"),
                 files_fingerprint(&[PathBuf::from("/tmp/a")])
             );
+        }
+
+        #[test]
+        fn image_fingerprint_survives_png_round_trip() {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let png = STANDARD
+                .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+                .unwrap();
+            let image = RustImageData::from_bytes(&png).unwrap();
+            let first = image_fingerprint(&image).unwrap();
+            let encoded = image.to_png().unwrap();
+            let decoded = RustImageData::from_bytes(encoded.get_bytes()).unwrap();
+            assert_eq!(first, image_fingerprint(&decoded).unwrap());
+            assert_ne!(first, text_fingerprint("not an image"));
         }
 
         #[test]
@@ -336,6 +430,16 @@ impl ClipboardBridge {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = text;
+            bail!("当前平台不支持剪贴板同步")
+        }
+    }
+
+    pub fn apply_image(&self, png: &[u8]) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        return desktop::apply_image(self, png);
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = png;
             bail!("当前平台不支持剪贴板同步")
         }
     }

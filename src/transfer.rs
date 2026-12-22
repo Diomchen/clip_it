@@ -26,9 +26,11 @@ use crate::{
     },
     confirmation::{self, Decision, IncomingSummary},
     protocol::{
-        BenchmarkRequest, ChunkRange, ClipboardText, CompleteTransfer, ConnectionUpdate, EntryKind,
-        FileChunk, FileEntry, MAX_CLIPBOARD_TEXT_BYTES, MAX_MANIFEST_BYTES, Manifest,
-        PROTOCOL_VERSION, Ping, Pong, Request, Response, SenderIdentity, TransferIntent,
+        BenchmarkRequest, ChunkRange, ClipboardImage, ClipboardText, CompleteTransfer,
+        ConnectionUpdate, EntryKind, FileChunk, FileEntry, MAX_CLIPBOARD_IMAGE_BYTES,
+        MAX_CLIPBOARD_IMAGE_DIMENSION, MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_TEXT_BYTES,
+        MAX_MANIFEST_BYTES, Manifest, PROTOCOL_VERSION, Ping, Pong, Request, Response,
+        SenderIdentity, TransferIntent,
     },
 };
 
@@ -154,6 +156,9 @@ async fn receive_one(
         }
         Request::ClipboardText(message) => {
             receive_clipboard_text(stream, peer, devices, clipboard, message).await
+        }
+        Request::ClipboardImage(message) => {
+            receive_clipboard_image(stream, peer, devices, clipboard, message).await
         }
         Request::Ping(message) => receive_ping(stream, devices, message).await,
         Request::Connection(message) => receive_connection(stream, &devices.paired, message).await,
@@ -330,6 +335,89 @@ async fn receive_clipboard_text(
         peer,
         message.text.len()
     );
+    Ok(())
+}
+
+async fn receive_clipboard_image(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    devices: &DeviceStores,
+    clipboard: &ClipboardBridge,
+    message: ClipboardImage,
+) -> Result<()> {
+    if message.version != PROTOCOL_VERSION {
+        send_response(&mut stream, false, "协议版本不兼容", 0, 0).await?;
+        bail!("unsupported protocol version {}", message.version);
+    }
+    if let Err(error) = validate_sender(&message.sender) {
+        send_response(&mut stream, false, &error.to_string(), 0, 0).await?;
+        return Err(error);
+    }
+    if let Err(error) = validate_clipboard_image(&message) {
+        send_response(&mut stream, false, &error.to_string(), 0, 0).await?;
+        return Err(error);
+    }
+
+    let paired = match devices.paired.list() {
+        Ok(devices) => devices.iter().any(|device| device.id == message.sender.id),
+        Err(error) => {
+            send_response(&mut stream, false, "读取配对设备失败", 0, 0).await?;
+            return Err(error);
+        }
+    };
+    if !devices.clipboard_sync || !paired {
+        return send_response(&mut stream, false, "未开启剪贴板同步或设备尚未配对", 0, 0).await;
+    }
+
+    // Ask the sender for the raw PNG only after authorization so an unpaired
+    // device cannot make the receiver buffer an image payload.
+    send_response(&mut stream, true, "ready", 0, 0).await?;
+    let mut png = vec![0_u8; message.bytes as usize];
+    time::timeout(Duration::from_secs(120), stream.read_exact(&mut png))
+        .await
+        .context("等待图片剪贴板数据超时")??;
+    if blake3::hash(&png).to_hex().as_str() != message.digest {
+        send_response(&mut stream, false, "图片剪贴板完整性校验失败", 0, 0).await?;
+        bail!("clipboard image digest mismatch");
+    }
+
+    if let Err(error) = clipboard.apply_image(&png) {
+        send_response(
+            &mut stream,
+            false,
+            &format!("写入系统剪贴板失败: {error}"),
+            0,
+            0,
+        )
+        .await?;
+        return Err(error);
+    }
+    send_response(&mut stream, true, "clipboard updated", 0, png.len() as u64).await?;
+    println!(
+        "已同步来自 {} ({}) 的图片剪贴板（{}x{}，{} 字节）",
+        message.sender.name,
+        peer,
+        message.width,
+        message.height,
+        png.len()
+    );
+    Ok(())
+}
+
+fn validate_clipboard_image(message: &ClipboardImage) -> Result<()> {
+    if message.event_id.is_nil()
+        || message.width == 0
+        || message.height == 0
+        || message.width > MAX_CLIPBOARD_IMAGE_DIMENSION
+        || message.height > MAX_CLIPBOARD_IMAGE_DIMENSION
+        || u64::from(message.width) * u64::from(message.height) > MAX_CLIPBOARD_IMAGE_PIXELS
+        || message.bytes == 0
+        || message.bytes > MAX_CLIPBOARD_IMAGE_BYTES as u64
+        || message.digest.len() != 64
+        || !message.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("图片剪贴板内容无效或过大");
+    }
     Ok(())
 }
 
@@ -754,6 +842,46 @@ pub async fn send_clipboard_text(
         .context("等待文字剪贴板同步确认超时")??;
     if !response.ok {
         bail!("接收端拒绝文字剪贴板同步: {}", response.message);
+    }
+    Ok(())
+}
+
+pub async fn send_clipboard_image(
+    target: SocketAddr,
+    png: &[u8],
+    width: u32,
+    height: u32,
+    event_id: Uuid,
+    sender: &Identity,
+) -> Result<()> {
+    let header = ClipboardImage {
+        version: PROTOCOL_VERSION,
+        sender: sender_identity(sender),
+        event_id,
+        width,
+        height,
+        bytes: png.len() as u64,
+        digest: blake3::hash(png).to_hex().to_string(),
+    };
+    validate_clipboard_image(&header)?;
+    let mut stream = connect(target).await?;
+    stream.set_nodelay(true)?;
+    write_json(&mut stream, &Request::ClipboardImage(header)).await?;
+    let ready: Response = time::timeout(Duration::from_secs(10), read_json(&mut stream))
+        .await
+        .context("等待图片剪贴板同步确认超时")??;
+    if !ready.ok {
+        bail!("接收端拒绝图片剪贴板同步: {}", ready.message);
+    }
+    time::timeout(Duration::from_secs(120), stream.write_all(png))
+        .await
+        .context("发送图片剪贴板超时")??;
+    stream.flush().await?;
+    let response: Response = time::timeout(Duration::from_secs(60), read_json(&mut stream))
+        .await
+        .context("等待图片剪贴板同步确认超时")??;
+    if !response.ok {
+        bail!("接收端拒绝图片剪贴板同步: {}", response.message);
     }
     Ok(())
 }
@@ -1415,6 +1543,52 @@ mod tests {
                 .any(|device| device.id == sender.id)
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn validates_clipboard_image_metadata() {
+        let base = ClipboardImage {
+            version: PROTOCOL_VERSION,
+            sender: SenderIdentity {
+                id: Uuid::new_v4(),
+                name: "Sender".into(),
+            },
+            event_id: Uuid::new_v4(),
+            width: 640,
+            height: 480,
+            bytes: 1024,
+            digest: "a".repeat(64),
+        };
+        assert!(validate_clipboard_image(&base).is_ok());
+        assert!(
+            validate_clipboard_image(&ClipboardImage {
+                digest: "not-hex".into(),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_clipboard_image(&ClipboardImage {
+                bytes: MAX_CLIPBOARD_IMAGE_BYTES as u64 + 1,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_clipboard_image(&ClipboardImage {
+                width: MAX_CLIPBOARD_IMAGE_DIMENSION + 1,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_clipboard_image(&ClipboardImage {
+                width: 10_000,
+                height: 10_000,
+                ..base
+            })
+            .is_err()
+        );
     }
 
     #[test]

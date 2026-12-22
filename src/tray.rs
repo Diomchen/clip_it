@@ -57,6 +57,7 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
     let open_downloads = MenuItem::new("打开接收目录", true, None);
     let restart = MenuItem::new("重启后台服务", true, None);
     let configure = MenuItem::new("设置…", true, None);
+    let phone_share = MenuItem::new("手机传文件…", true, None);
     let update_item = MenuItem::new("正在检查更新…", false, None);
     let startup = CheckMenuItem::new("登录时自动启动", true, integration::startup_enabled(), None);
     let quit = MenuItem::new("退出 ClipIt", true, None);
@@ -66,6 +67,7 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
         &open_downloads,
         &restart,
         &configure,
+        &phone_share,
         &update_item,
         &startup,
         &PredefinedMenuItem::separator(),
@@ -134,6 +136,8 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
                     service.restart(&mut current_config, &status);
                 } else if event.id == *configure.id() {
                     spawn_settings(&current_config);
+                } else if event.id == *phone_share.id() {
+                    spawn_phone_share(&current_config);
                 } else if event.id == *update_item.id() && !update_busy {
                     retry_update_at = None;
                     update_busy = true;
@@ -365,24 +369,34 @@ impl Service {
 }
 
 fn spawn_settings(config: &AppConfig) {
+    spawn_subcommand(config, &["configure"], "设置");
+}
+
+fn spawn_phone_share(config: &AppConfig) {
+    spawn_subcommand(config, &["phone"], "手机传文件");
+}
+
+fn spawn_subcommand(config: &AppConfig, args: &[&str], label: &str) {
     let executable = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("无法打开设置: {error}");
+            eprintln!("无法打开{label}: {error}");
             return;
         }
     };
     let config_dir = config.config_dir.clone();
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let label = label.to_owned();
     std::thread::spawn(move || {
         let mut command = Command::new(executable);
+        command.args(&args);
         command
-            .arg("configure")
             .env("CLIP_IT_CONFIG_DIR", config_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         suppress_windows_console(&mut command);
         if let Err(error) = command.status() {
-            eprintln!("无法打开设置: {error}");
+            eprintln!("无法打开{label}: {error}");
         }
     });
 }

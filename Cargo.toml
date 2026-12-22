@@ -28,7 +28,7 @@ uuid = { version = "1.18", features = ["v4", "serde"] }
 walkdir = "2.5"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
-clipboard-rs = { version = "0.3.5", default-features = false, features = ["wayland"] }
+clipboard-rs = { version = "0.3.5", default-features = false, features = ["wayland", "image"] }
 tao = { version = "0.35.3", default-features = false, features = ["x11", "dbus"] }
 tray-icon = { version = "0.24.1", default-features = false, features = ["gtk", "libxdo"] }
 

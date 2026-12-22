@@ -5,6 +5,7 @@ mod discovery;
 mod integration;
 mod panel;
 mod phone;
+mod phone_panel;
 mod picker;
 mod protocol;
 mod settings_ui;
@@ -72,6 +73,11 @@ enum Command {
     /// Open the browser-based device picker (used by the context menu).
     Pick {
         #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Open a QR page for uploading from a phone and optionally sharing paths.
+    Phone {
+        /// Files or folders to make downloadable by the phone.
         paths: Vec<PathBuf>,
     },
     /// Install or remove the native file-manager context-menu entry.
@@ -201,6 +207,7 @@ async fn main() -> Result<()> {
             );
         }
         Some(Command::Pick { paths }) => picker::run(paths, config).await?,
+        Some(Command::Phone { paths }) => phone_panel::run(paths, config).await?,
         Some(Command::Integrate { action }) => match action {
             IntegrationAction::Install => integration::install()?,
             IntegrationAction::Remove => integration::remove()?,

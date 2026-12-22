@@ -13,17 +13,23 @@ and ports.
 - Protocol v3 includes sender identity, a persistent trusted-device list, and a
   loopback-only confirmation page for unknown senders.
 - The desktop executable provides a Windows tray / macOS menu-bar controller,
-  login startup, loopback settings, and optional file-only clipboard sync.
+  login startup, loopback settings, and optional clipboard sync for text,
+  images, files and folders.
 - Protocol v4 adds resumable 32 MiB chunks, four parallel transfer streams,
   a LAN benchmark command, and live device status.
 - Version 0.5 adds signed automatic updates and a native Windows 11 top-level
   `IExplorerCommand` menu; do not introduce a bundled browser runtime.
 - Version 0.7 focused on file transfer. Current desktop clipboard sync supports
-  plain text, files and folders; there is no input capture, remote control or raw
-  bitmap sync. The optional clipboard watcher only sends to mutually paired,
-  reachable devices. Pairing and receive trust differ.
+  plain text, PNG clipboard images (16 MiB / 40 MP limit, BLAKE3-checked) and
+  files/folders; there is no input capture or remote control. The optional
+  clipboard watcher only sends to mutually paired, reachable devices. Pairing
+  and receive trust differ.
 - `panel` shares assets and HTTP helpers across settings, picker, confirmation
-  and phone download pages. Only the token-protected phone share is LAN-facing.
+  and phone pages. The token-protected phone share supports downloads and
+  streaming uploads to `download_dir/Phone/` (sanitized basenames, 4 GiB limit,
+  temporary-file writes); the tray "手机传文件…" entry opens a loopback-only
+  control panel with the QR code. Only the token-protected phone share is
+  LAN-facing.
 - The tray supervises its own receiver. Never advertise before binding TCP;
   verify local readiness via a bounded protocol ping and the child PID. Cached
   addresses require a matching receiver UUID; they are not credentials.
