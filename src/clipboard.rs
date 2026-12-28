@@ -47,6 +47,9 @@ mod desktop {
         attempt: u32,
         created_at: Instant,
         next_retry_at: Instant,
+        feedback_started: bool,
+        succeeded_peers: Vec<String>,
+        last_failed_peers: Vec<String>,
     }
 
     impl PendingSync {
@@ -57,6 +60,101 @@ mod desktop {
                 attempt: 0,
                 created_at: now,
                 next_retry_at: now,
+                feedback_started: false,
+                succeeded_peers: Vec::new(),
+                last_failed_peers: Vec::new(),
+            }
+        }
+
+        fn item_info(&self) -> (SyncItemKind, String) {
+            match &self.event {
+                LocalClipboardEvent::Text { .. } => (SyncItemKind::Text, "文本".to_owned()),
+                LocalClipboardEvent::Files { paths } => {
+                    (SyncItemKind::Files, format!("{} 个文件", paths.len()))
+                }
+            }
+        }
+
+        fn notify_attempt_started(&mut self, feedback: &FeedbackReporter, target_label: &str) {
+            let (item_kind, item_label) = self.item_info();
+            if !self.feedback_started {
+                self.feedback_started = true;
+                feedback.started(
+                    SyncDirection::Outgoing,
+                    item_kind,
+                    format!("正在同步{item_label}至 {target_label}…"),
+                );
+            } else {
+                feedback.progress(
+                    SyncDirection::Outgoing,
+                    item_kind,
+                    format!("正在重试同步{item_label}至 {target_label}…"),
+                );
+            }
+        }
+
+        fn finish_attempt(
+            &mut self,
+            feedback: &FeedbackReporter,
+            paired_ids: &HashSet<Uuid>,
+            succeeded: Vec<String>,
+            failed: Vec<String>,
+            now: Instant,
+        ) -> bool {
+            let (item_kind, item_label) = self.item_info();
+            self.succeeded_peers.extend(succeeded);
+            let will_retry = self.schedule_next(paired_ids, now);
+            if failed.is_empty() {
+                let (_, summary) = outgoing_sync_outcome(&item_label, &self.succeeded_peers, &[]);
+                feedback.succeeded(SyncDirection::Outgoing, item_kind, summary);
+                self.feedback_started = false;
+                self.succeeded_peers.clear();
+                self.last_failed_peers.clear();
+            } else {
+                self.last_failed_peers = failed;
+                if !will_retry {
+                    let (_, summary) = outgoing_sync_outcome(
+                        &item_label,
+                        &self.succeeded_peers,
+                        &self.last_failed_peers,
+                    );
+                    feedback.failed(SyncDirection::Outgoing, item_kind, summary);
+                    self.feedback_started = false;
+                }
+            }
+            will_retry
+        }
+
+        fn finish_without_targets(
+            &mut self,
+            feedback: &FeedbackReporter,
+            paired_ids: &HashSet<Uuid>,
+            now: Instant,
+        ) -> bool {
+            let will_retry = self.schedule_next(paired_ids, now);
+            if !will_retry && self.feedback_started {
+                let (item_kind, item_label) = self.item_info();
+                let summary = if self.last_failed_peers.is_empty() {
+                    format!("同步{item_label}失败：目标设备离线")
+                } else {
+                    outgoing_sync_outcome(
+                        &item_label,
+                        &self.succeeded_peers,
+                        &self.last_failed_peers,
+                    )
+                    .1
+                };
+                feedback.failed(SyncDirection::Outgoing, item_kind, summary);
+                self.feedback_started = false;
+            }
+            will_retry
+        }
+
+        fn cancel_feedback(&mut self, feedback: &FeedbackReporter, reason: &str) {
+            if self.feedback_started {
+                let (item_kind, _) = self.item_info();
+                feedback.failed(SyncDirection::Outgoing, item_kind, reason);
+                self.feedback_started = false;
             }
         }
 
@@ -194,7 +292,10 @@ mod desktop {
                             while let Ok(newer) = receiver.try_recv() {
                                 event = newer;
                             }
-                            pending = Some(PendingSync::new(event, Instant::now()));
+                            let inherited_active = current.feedback_started;
+                            let mut next = PendingSync::new(event, Instant::now());
+                            next.feedback_started = inherited_active;
+                            pending = Some(next);
                         }
                         _ = tokio::time::sleep_until(retry_at) => {}
                     }
@@ -235,6 +336,7 @@ mod desktop {
                         if let Some(current) = pending.as_mut()
                             && !current.schedule_next(&HashSet::new(), Instant::now())
                         {
+                            current.cancel_feedback(&feedback, "同步失败：读取设置出错");
                             pending = None;
                         }
                         continue;
@@ -244,6 +346,7 @@ mod desktop {
                         if let Some(current) = pending.as_mut()
                             && !current.schedule_next(&HashSet::new(), Instant::now())
                         {
+                            current.cancel_feedback(&feedback, "同步失败：读取设置出错");
                             pending = None;
                         }
                         continue;
@@ -251,18 +354,15 @@ mod desktop {
                 };
                 config = refreshed;
                 if !config.settings.clipboard_sync || paired_ids.is_empty() {
-                    pending = None;
+                    if let Some(mut current) = pending.take() {
+                        current.cancel_feedback(&feedback, "剪贴板同步已关闭");
+                    }
                     continue;
                 }
                 let Some(current) = pending.as_mut() else {
                     continue;
                 };
-                let (item_kind, item_label) = match &current.event {
-                    LocalClipboardEvent::Text { .. } => (SyncItemKind::Text, "文本".to_owned()),
-                    LocalClipboardEvent::Files { paths } => {
-                        (SyncItemKind::Files, format!("{} 个文件", paths.len()))
-                    }
-                };
+                let (item_kind, _) = current.item_info();
                 let fallback_duration = match last_udp_fallback {
                     Some(at) if at.elapsed() < UDP_FALLBACK_COOLDOWN => Duration::ZERO,
                     _ => Duration::from_millis(1400),
@@ -273,6 +373,7 @@ mod desktop {
                     Err(error) => {
                         eprintln!("自动同步剪贴板时发现设备失败: {error:#}");
                         if !current.schedule_next(&paired_ids, Instant::now()) {
+                            current.feedback_started = false;
                             pending = None;
                             feedback.failed(
                                 SyncDirection::Outgoing,
@@ -299,7 +400,7 @@ mod desktop {
                     targets.push(peer);
                 }
                 if targets.is_empty() {
-                    if !current.schedule_next(&paired_ids, Instant::now()) {
+                    if !current.finish_without_targets(&feedback, &paired_ids, Instant::now()) {
                         pending = None;
                     }
                     continue;
@@ -309,11 +410,7 @@ mod desktop {
                 } else {
                     format!("{} 台设备", targets.len())
                 };
-                feedback.started(
-                    SyncDirection::Outgoing,
-                    item_kind,
-                    format!("正在同步{item_label}至 {target_label}…"),
-                );
+                current.notify_attempt_started(&feedback, &target_label);
 
                 let mut sends = tokio::task::JoinSet::new();
                 for peer in targets {
@@ -360,13 +457,13 @@ mod desktop {
                         }
                     }
                 }
-                let (ok, summary) = outgoing_sync_outcome(&item_label, &succeeded, &failed);
-                if ok {
-                    feedback.succeeded(SyncDirection::Outgoing, item_kind, summary);
-                } else {
-                    feedback.failed(SyncDirection::Outgoing, item_kind, summary);
-                }
-                if !current.schedule_next(&paired_ids, Instant::now()) {
+                if !current.finish_attempt(
+                    &feedback,
+                    &paired_ids,
+                    succeeded,
+                    failed,
+                    Instant::now(),
+                ) {
                     pending = None;
                 }
             }
@@ -631,6 +728,87 @@ mod desktop {
                 outgoing_sync_outcome("3 个文件", &["Mac".into()], &["PC".into()]),
                 (false, "同步3 个文件部分失败（1 成功，1 失败）".into())
             );
+        }
+
+        #[test]
+        fn pending_sync_retries_emit_progress_and_single_terminal_feedback() {
+            use crate::feedback::{FeedbackListener, SyncEventKind};
+
+            let listener = FeedbackListener::bind().unwrap();
+            let reporter = FeedbackReporter::for_target(
+                std::net::SocketAddr::from(([127, 0, 0, 1], listener.port())),
+                listener.token().to_owned(),
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            listener.spawn(move |event| {
+                let _ = tx.send(event);
+            });
+
+            let now = Instant::now();
+            let peer_a = Uuid::new_v4();
+            let paired = HashSet::from([peer_a]);
+
+            // Scenario 1: transient failure on attempt 0, recovery on attempt 1 ->
+            // Started -> Progress -> Succeeded (no spurious Failed event).
+            let mut recovering = PendingSync::new(
+                LocalClipboardEvent::Text {
+                    event_id: Uuid::new_v4(),
+                    text: "recovering".into(),
+                },
+                now,
+            );
+            recovering.notify_attempt_started(&reporter, "Mac");
+            assert!(recovering.finish_attempt(&reporter, &paired, vec![], vec!["Mac".into()], now));
+            recovering.notify_attempt_started(&reporter, "Mac");
+            recovering.delivered.insert(peer_a);
+            assert!(!recovering.finish_attempt(
+                &reporter,
+                &paired,
+                vec!["Mac".into()],
+                vec![],
+                now + Duration::from_secs(1),
+            ));
+
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                events.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            }
+            assert_eq!(events[0].kind, SyncEventKind::Started);
+            assert_eq!(events[1].kind, SyncEventKind::Progress);
+            assert_eq!(events[2].kind, SyncEventKind::Succeeded);
+            assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+            // Scenario 2: repeated failures until exhausted ->
+            // Started -> Progress...(x4) -> single Failed event (no duplicate failures).
+            let mut failing = PendingSync::new(
+                LocalClipboardEvent::Text {
+                    event_id: Uuid::new_v4(),
+                    text: "exhausted".into(),
+                },
+                now,
+            );
+            for attempt in 0..SYNC_MAX_ATTEMPTS {
+                failing.notify_attempt_started(&reporter, "PC");
+                let will_retry =
+                    failing.finish_attempt(&reporter, &paired, vec![], vec!["PC".into()], now);
+                assert_eq!(will_retry, attempt + 1 < SYNC_MAX_ATTEMPTS);
+            }
+
+            let mut fail_events = Vec::new();
+            for _ in 0..(SYNC_MAX_ATTEMPTS + 1) {
+                fail_events.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            }
+            assert_eq!(fail_events[0].kind, SyncEventKind::Started);
+            assert!(
+                fail_events[1..SYNC_MAX_ATTEMPTS as usize]
+                    .iter()
+                    .all(|e| e.kind == SyncEventKind::Progress)
+            );
+            assert_eq!(
+                fail_events[SYNC_MAX_ATTEMPTS as usize].kind,
+                SyncEventKind::Failed
+            );
+            assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
         }
     }
 }
