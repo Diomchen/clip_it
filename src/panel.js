@@ -322,6 +322,15 @@ if (settings) {
     $('#policyHint').className = $('#policy').value === 'accept-all' ? 'error' : '';
   };
   $('#policy').onchange();
+  $('#feedback').onchange = () => {
+    const hints = {
+      'subtle':'同步进行中、完成或失败时，仅在托盘图标和菜单中轻柔提示，不弹窗不发声。',
+      'notify':'除托盘微提示外，在同步完成或失败时显示短暂自动消失的静音桌面通知。',
+      'off':'关闭所有托盘动画、状态角标和桌面通知，保持完全静默。'
+    };
+    $('#feedbackHint').textContent = hints[$('#feedback').value];
+  };
+  $('#feedback').onchange();
   const port = $('#port'), sync = settings.elements.clipboard;
   settings.oninput = () => {
     $('#restartHint').hidden = port.value === port.defaultValue && sync.checked === sync.defaultChecked;

@@ -260,6 +260,7 @@ async function main() {
     await panel.getByRole('button',{name:'使用图标 🍎'}).click();
     await panel.locator('#name').fill('客厅 Mac & 主机');
     await panel.locator('#policy').selectOption('trusted-only');
+    await panel.locator('#feedback').selectOption('notify');
     await panel.locator('#restartHint').waitFor({state:'hidden'});
     await panel.getByRole('switch').check();
     await panel.locator('#restartHint').waitFor();
@@ -276,7 +277,7 @@ async function main() {
     await stale.locator('#save').click();
     await stale.getByText(/设置已在其他窗口更改/).waitFor();
     const saved = JSON.parse(fs.readFileSync(path.join(root,'Mac','settings.json')));
-    assert.deepEqual(saved,{device_name:'客厅 Mac & 主机', device_emoji:'🍎',transfer_port:ports.Mac,receive_policy:'trusted-only',clipboard_sync:true});
+    assert.deepEqual(saved,{device_name:'客厅 Mac & 主机', device_emoji:'🍎',transfer_port:ports.Mac,receive_policy:'trusted-only',clipboard_sync:true,sync_feedback:'notify'});
     assert.deepEqual(errors,[]);
     console.log('Address change, disconnect, offline status, port validation, profile, policy, file sync and conflicting saves OK');
   } finally {

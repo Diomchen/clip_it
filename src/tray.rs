@@ -17,6 +17,11 @@ use tray_icon::{
 
 use crate::{
     config::AppConfig,
+    feedback::{
+        FeedbackListener, FeedbackStateMachine, FeedbackTransition, FeedbackVisualState, SyncEvent,
+        TRAY_EVENT_PORT_ENV, TRAY_EVENT_TOKEN_ENV, render_tray_icon_rgba,
+        send_desktop_notification,
+    },
     integration,
     protocol::TRAY_INSTANCE_PORT,
     update::{self, UpdateInfo},
@@ -26,6 +31,7 @@ use crate::{
 enum UserEvent {
     Menu(MenuEvent),
     Health(u32, bool),
+    SyncFeedback(SyncEvent),
     UpdateChecked(Result<Option<UpdateInfo>, String>),
     UpdateInstalled(Result<String, String>),
 }
@@ -52,8 +58,21 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
     let update_proxy = event_loop.create_proxy();
 
     let health_proxy = event_loop.create_proxy();
+    let feedback_proxy = event_loop.create_proxy();
+    let feedback_listener = FeedbackListener::bind().ok();
+    let feedback_ipc = feedback_listener
+        .as_ref()
+        .map(|listener| (listener.port(), listener.token().to_owned()));
+    if let Some(listener) = feedback_listener {
+        listener.spawn(move |event| {
+            let _ = feedback_proxy.send_event(UserEvent::SyncFeedback(event));
+        });
+    }
+
+    let mut feedback = FeedbackStateMachine::new(config.settings.sync_feedback);
     let menu = Menu::new();
     let status = MenuItem::new("正在启动文件服务…", false, None);
+    let sync_status = MenuItem::new(feedback.menu_status_text(), false, None);
     let open_downloads = MenuItem::new("打开接收目录", true, None);
     let restart = MenuItem::new("重启后台服务", true, None);
     let configure = MenuItem::new("设置…", true, None);
@@ -62,6 +81,7 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
     let quit = MenuItem::new("退出 ClipIt", true, None);
     menu.append_items(&[
         &status,
+        &sync_status,
         &PredefinedMenuItem::separator(),
         &open_downloads,
         &restart,
@@ -78,15 +98,15 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
     let initial_tray_icon = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip("ClipIt - 局域网文件传输")
+            .with_tooltip(feedback.tooltip())
             .with_icon_as_template(cfg!(target_os = "macos"))
-            .with_icon(tray_icon_image())
+            .with_icon(tray_icon_image(feedback.visual_state()))
             .build()
     }))
     .map_err(|_| anyhow::anyhow!("创建托盘图标时图形后端异常退出"))?
     .context("创建 ClipIt 托盘图标失败")?;
 
-    let mut service = Service::default();
+    let mut service = Service::new(feedback_ipc);
     let mut current_config = config;
     service.start(&mut current_config, &status);
     let mut tray_icon: Option<TrayIcon> = Some(initial_tray_icon);
@@ -99,7 +119,6 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(next_health_check);
         let _keep_instance_guard = &instance_guard;
 
         match event {
@@ -107,36 +126,78 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
                 check_for_update(update_proxy.clone());
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                next_health_check = Instant::now() + Duration::from_secs(2);
-                *control_flow = ControlFlow::WaitUntil(next_health_check);
-                if retry_update_at.is_some_and(|when| Instant::now() >= when) && !update_busy {
-                    retry_update_at = None;
-                    update_busy = true;
-                    update_item.set_enabled(false);
-                    update_item.set_text("正在检查更新…");
-                    check_for_update(update_proxy.clone());
+                let now = Instant::now();
+                let transition = feedback.tick(now);
+                apply_feedback_transition(tray_icon.as_ref(), &sync_status, &feedback, transition);
+                if now >= next_health_check {
+                    next_health_check = now + Duration::from_secs(2);
+                    if current_config.reload_settings().is_ok()
+                        && current_config.settings.sync_feedback != feedback.mode()
+                    {
+                        let transition = feedback.set_mode(current_config.settings.sync_feedback);
+                        apply_feedback_transition(
+                            tray_icon.as_ref(),
+                            &sync_status,
+                            &feedback,
+                            transition,
+                        );
+                    }
+                    if retry_update_at.is_some_and(|when| now >= when) && !update_busy {
+                        retry_update_at = None;
+                        update_busy = true;
+                        update_item.set_enabled(false);
+                        update_item.set_text("正在检查更新…");
+                        check_for_update(update_proxy.clone());
+                    }
+                    let (pid, restarted) = service.poll(&mut current_config, &status);
+                    if restarted {
+                        let transition = feedback.reset_active();
+                        apply_feedback_transition(
+                            tray_icon.as_ref(),
+                            &sync_status,
+                            &feedback,
+                            transition,
+                        );
+                    }
+                    if !health_check_in_flight && let Some(pid) = pid {
+                        health_check_in_flight = true;
+                        let identity = current_config.identity.clone();
+                        let proxy = health_proxy.clone();
+                        runtime.spawn(async move {
+                            let ready = crate::transfer::local_ready(&identity, Some(pid)).await;
+                            let _ = proxy.send_event(UserEvent::Health(pid, ready));
+                        });
+                    }
                 }
-                if !health_check_in_flight
-                    && let Some(pid) = service.poll(&mut current_config, &status)
-                {
-                    health_check_in_flight = true;
-                    let identity = current_config.identity.clone();
-                    let proxy = health_proxy.clone();
-                    runtime.spawn(async move {
-                        let ready = crate::transfer::local_ready(&identity, Some(pid)).await;
-                        let _ = proxy.send_event(UserEvent::Health(pid, ready));
-                    });
-                }
+            }
+            Event::UserEvent(UserEvent::SyncFeedback(sync_event)) => {
+                let transition = feedback.apply_event(sync_event, Instant::now());
+                apply_feedback_transition(tray_icon.as_ref(), &sync_status, &feedback, transition);
             }
             Event::UserEvent(UserEvent::Health(pid, ready)) => {
                 health_check_in_flight = false;
-                if service.child.as_ref().map(Child::id) == Some(pid) {
-                    service.health(ready, &mut current_config, &status);
+                if service.child.as_ref().map(Child::id) == Some(pid)
+                    && service.health(ready, &mut current_config, &status)
+                {
+                    let transition = feedback.reset_active();
+                    apply_feedback_transition(
+                        tray_icon.as_ref(),
+                        &sync_status,
+                        &feedback,
+                        transition,
+                    );
                 }
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == *restart.id() {
                     service.restart(&mut current_config, &status);
+                    let transition = feedback.reset_active();
+                    apply_feedback_transition(
+                        tray_icon.as_ref(),
+                        &sync_status,
+                        &feedback,
+                        transition,
+                    );
                 } else if event.id == *configure.id() {
                     spawn_settings(&current_config);
                 } else if event.id == *update_item.id() && !update_busy {
@@ -220,7 +281,37 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
             Event::LoopDestroyed => service.stop(),
             _ => {}
         }
+
+        if *control_flow != ControlFlow::Exit {
+            let next_wakeup = match feedback.next_deadline() {
+                Some(deadline) => next_health_check.min(deadline),
+                None => next_health_check,
+            };
+            *control_flow = ControlFlow::WaitUntil(next_wakeup);
+        }
     });
+}
+
+fn apply_feedback_transition(
+    tray_icon: Option<&TrayIcon>,
+    sync_status: &MenuItem,
+    feedback: &FeedbackStateMachine,
+    transition: FeedbackTransition,
+) {
+    if transition.menu_changed {
+        sync_status.set_text(feedback.menu_status_text());
+    }
+    if let Some(tray) = tray_icon {
+        if transition.icon_changed {
+            let _ = tray.set_icon(Some(tray_icon_image(feedback.visual_state())));
+        }
+        if transition.tooltip_changed {
+            let _ = tray.set_tooltip(Some(feedback.tooltip()));
+        }
+    }
+    if let Some(notification) = transition.notification {
+        send_desktop_notification(notification);
+    }
 }
 
 fn check_for_update(proxy: EventLoopProxy<UserEvent>) {
@@ -250,7 +341,7 @@ fn install_update(
     });
 }
 
-fn spawn_service(config: &AppConfig) -> Result<Child> {
+fn spawn_service(config: &AppConfig, feedback_ipc: Option<&(u16, String)>) -> Result<Child> {
     std::fs::create_dir_all(&config.config_dir)?;
     let log = OpenOptions::new()
         .create(true)
@@ -263,6 +354,11 @@ fn spawn_service(config: &AppConfig) -> Result<Child> {
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
+    if let Some((port, token)) = feedback_ipc {
+        command
+            .env(TRAY_EVENT_PORT_ENV, port.to_string())
+            .env(TRAY_EVENT_TOKEN_ENV, token);
+    }
     suppress_windows_console(&mut command);
     command.spawn().context("启动 ClipIt 后台服务失败")
 }
@@ -274,9 +370,17 @@ struct Service {
     failures: u32,
     missed: u32,
     was_ready: bool,
+    feedback_ipc: Option<(u16, String)>,
 }
 
 impl Service {
+    fn new(feedback_ipc: Option<(u16, String)>) -> Self {
+        Self {
+            feedback_ipc,
+            ..Self::default()
+        }
+    }
+
     fn start(&mut self, config: &mut AppConfig, status: &MenuItem) {
         self.missed = 0;
         self.was_ready = false;
@@ -288,7 +392,7 @@ impl Service {
             self.schedule_retry(status);
             return;
         }
-        match spawn_service(config) {
+        match spawn_service(config, self.feedback_ipc.as_ref()) {
             Ok(child) => {
                 self.child = Some(child);
                 status.set_text("正在检查文件服务…");
@@ -307,27 +411,33 @@ impl Service {
         status.set_text(format!("文件服务异常 · {} 秒后重试", delay.as_secs()));
     }
 
-    fn poll(&mut self, config: &mut AppConfig, status: &MenuItem) -> Option<u32> {
+    fn poll(&mut self, config: &mut AppConfig, status: &MenuItem) -> (Option<u32>, bool) {
+        let mut restarted = false;
         if self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.start(config, status);
+            restarted = true;
         }
-        let child = self.child.as_mut()?;
+        let Some(child) = self.child.as_mut() else {
+            return (None, restarted);
+        };
         match child.try_wait() {
-            Ok(None) => return Some(child.id()),
+            Ok(None) => return (Some(child.id()), restarted),
             // A managed receiver exits cleanly to request a port/watcher change.
             Ok(Some(exit)) if exit.success() => {
                 self.child = None;
                 self.start(config, status);
+                restarted = true;
             }
             _ => {
                 self.stop();
                 self.schedule_retry(status);
+                restarted = true;
             }
         }
-        None
+        (None, restarted)
     }
 
-    fn health(&mut self, ready: bool, config: &mut AppConfig, status: &MenuItem) {
+    fn health(&mut self, ready: bool, config: &mut AppConfig, status: &MenuItem) -> bool {
         let port = config.settings.transfer_port;
         if ready {
             self.was_ready = true;
@@ -339,6 +449,7 @@ impl Service {
                 "已关闭"
             };
             status.set_text(format!("本机可接收 · TCP {port} · 复制同步设置{sync}"));
+            false
         } else {
             self.missed += 1;
             if self.was_ready {
@@ -356,7 +467,9 @@ impl Service {
                     self.stop();
                     self.schedule_retry(status);
                 }
+                return true;
             }
+            false
         }
     }
 
@@ -410,34 +523,9 @@ fn suppress_windows_console(command: &mut Command) {
     let _ = command;
 }
 
-fn tray_icon_image() -> Icon {
-    // Amber terminal prompt `>▊`, matching the app icon. On macOS the
-    // icon is used as a template, so only the alpha channel matters there.
-    let size = 32_u32;
-    let mut rgba = vec![0_u8; (size * size * 4) as usize];
-    let mut paint = |x: i32, y: i32| {
-        if (0..size as i32).contains(&x) && (0..size as i32).contains(&y) {
-            let offset = ((y as u32 * size + x as u32) * 4) as usize;
-            rgba[offset] = 255;
-            rgba[offset + 1] = 176;
-            rgba[offset + 2] = 0;
-            rgba[offset + 3] = 255;
-        }
-    };
-    for step in 0..=10 {
-        for dx in 0..3 {
-            for dy in 0..3 {
-                paint(5 + step + dx, 6 + step + dy);
-                paint(5 + step + dx, 26 - step - dy);
-            }
-        }
-    }
-    for x in 21..=27 {
-        for y in 13..=26 {
-            paint(x, y);
-        }
-    }
-    Icon::from_rgba(rgba, size, size).expect("托盘图标像素尺寸固定有效")
+fn tray_icon_image(state: &FeedbackVisualState) -> Icon {
+    let (rgba, width, height) = render_tray_icon_rgba(state);
+    Icon::from_rgba(rgba, width, height).expect("托盘图标像素尺寸固定有效")
 }
 
 #[cfg(target_os = "macos")]
