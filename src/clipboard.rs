@@ -4,7 +4,7 @@ use anyhow::Result;
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use anyhow::bail;
 
-use crate::config::AppConfig;
+use crate::{config::AppConfig, feedback::FeedbackReporter};
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod desktop {
@@ -26,6 +26,7 @@ mod desktop {
     use crate::{
         config::AppConfig,
         discovery::Discovery,
+        feedback::{FeedbackReporter, SyncDirection, SyncItemKind},
         protocol::TransferIntent,
         transfer::{send_clipboard_text, send_paths_with_intent},
     };
@@ -109,7 +110,11 @@ mod desktop {
         Ok(())
     }
 
-    pub(super) fn start(mut config: AppConfig, bridge: ClipboardBridge) -> Result<()> {
+    pub(super) fn start(
+        mut config: AppConfig,
+        bridge: ClipboardBridge,
+        feedback: FeedbackReporter,
+    ) -> Result<()> {
         #[cfg(target_os = "linux")]
         if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
             anyhow::bail!("当前没有图形剪贴板会话");
@@ -140,14 +145,6 @@ mod desktop {
                 if config.reload_settings().is_err() || !config.settings.clipboard_sync {
                     continue;
                 }
-                let discovery = Discovery::new(&config);
-                let peers = match discovery.peers(Duration::from_millis(1400)).await {
-                    Ok(peers) => peers,
-                    Err(error) => {
-                        eprintln!("自动同步剪贴板时发现设备失败: {error:#}");
-                        continue;
-                    }
-                };
                 let paired_ids = match config.paired_devices.list() {
                     Ok(devices) => devices.into_iter().map(|d| d.id).collect::<HashSet<_>>(),
                     Err(error) => {
@@ -155,14 +152,54 @@ mod desktop {
                         continue;
                     }
                 };
-                let mut sends = tokio::task::JoinSet::new();
-                for peer in peers {
-                    if !paired_ids.contains(&peer.id) || !peer.paired || !peer.clipboard_sync {
+                if paired_ids.is_empty() {
+                    continue;
+                }
+                let (item_kind, item_label) = match &event {
+                    LocalClipboardEvent::Text { .. } => (SyncItemKind::Text, "文本".to_owned()),
+                    LocalClipboardEvent::Files { paths } => {
+                        (SyncItemKind::Files, format!("{} 个文件", paths.len()))
+                    }
+                };
+                let discovery = Discovery::new(&config);
+                let peers = match discovery.peers(Duration::from_millis(1400)).await {
+                    Ok(peers) => peers,
+                    Err(error) => {
+                        eprintln!("自动同步剪贴板时发现设备失败: {error:#}");
+                        feedback.failed(
+                            SyncDirection::Outgoing,
+                            item_kind,
+                            "同步失败：发现设备出错",
+                        );
                         continue;
                     }
+                };
+                let targets = peers
+                    .into_iter()
+                    .filter(|peer| {
+                        paired_ids.contains(&peer.id) && peer.paired && peer.clipboard_sync
+                    })
+                    .collect::<Vec<_>>();
+                if targets.is_empty() {
+                    continue;
+                }
+                let target_label = if targets.len() == 1 {
+                    targets[0].name.clone()
+                } else {
+                    format!("{} 台设备", targets.len())
+                };
+                feedback.started(
+                    SyncDirection::Outgoing,
+                    item_kind,
+                    format!("正在同步{item_label}至 {target_label}…"),
+                );
+
+                let mut sends = tokio::task::JoinSet::new();
+                for peer in targets {
                     let identity = config.identity.clone();
                     let event = event.clone();
                     sends.spawn(async move {
+                        let peer_name = peer.name;
                         let result = match event {
                             LocalClipboardEvent::Text { event_id, text } => {
                                 send_clipboard_text(peer.addr, &text, event_id, &identity).await
@@ -176,16 +213,70 @@ mod desktop {
                             .await
                             .map(|_| ()),
                         };
-                        if let Err(error) = result {
-                            eprintln!("自动同步剪贴板到 {} 失败: {error:#}", peer.name);
+                        if let Err(error) = &result {
+                            eprintln!("自动同步剪贴板到 {peer_name} 失败: {error:#}");
                         }
+                        (peer_name, result.is_ok())
                     });
                 }
                 // Don't run overlapping sessions for repeated clipboard changes.
-                while sends.join_next().await.is_some() {}
+                let mut succeeded = Vec::new();
+                let mut failed = Vec::new();
+                while let Some(joined) = sends.join_next().await {
+                    match joined {
+                        Ok((name, true)) => succeeded.push(name),
+                        Ok((name, false)) => failed.push(name),
+                        Err(error) => {
+                            eprintln!("剪贴板同步任务异常退出: {error}");
+                            failed.push("未知设备".to_owned());
+                        }
+                    }
+                }
+                let (ok, summary) = outgoing_sync_outcome(&item_label, &succeeded, &failed);
+                if ok {
+                    feedback.succeeded(SyncDirection::Outgoing, item_kind, summary);
+                } else {
+                    feedback.failed(SyncDirection::Outgoing, item_kind, summary);
+                }
             }
         });
         Ok(())
+    }
+
+    fn outgoing_sync_outcome(
+        item_label: &str,
+        succeeded: &[String],
+        failed: &[String],
+    ) -> (bool, String) {
+        if failed.is_empty() {
+            let target = if succeeded.len() == 1 {
+                succeeded[0].as_str()
+            } else {
+                return (
+                    true,
+                    format!("已同步{item_label}至 {} 台设备", succeeded.len()),
+                );
+            };
+            (true, format!("已同步{item_label}至 {target}"))
+        } else if succeeded.is_empty() {
+            if failed.len() == 1 {
+                (false, format!("同步{item_label}至 {} 失败", failed[0]))
+            } else {
+                (
+                    false,
+                    format!("同步{item_label}至 {} 台设备失败", failed.len()),
+                )
+            }
+        } else {
+            (
+                false,
+                format!(
+                    "同步{item_label}部分失败（{} 成功，{} 失败）",
+                    succeeded.len(),
+                    failed.len()
+                ),
+            )
+        }
     }
 
     pub(super) fn apply_text(bridge: &ClipboardBridge, text: &str) -> Result<()> {
@@ -316,6 +407,26 @@ mod desktop {
                 Some(PathBuf::from("/tmp/plain.txt"))
             );
         }
+
+        #[test]
+        fn formats_outgoing_sync_outcomes_for_success_failure_and_partial() {
+            assert_eq!(
+                outgoing_sync_outcome("文本", &["Mac".into()], &[]),
+                (true, "已同步文本至 Mac".into())
+            );
+            assert_eq!(
+                outgoing_sync_outcome("2 个文件", &["Mac".into(), "PC".into()], &[]),
+                (true, "已同步2 个文件至 2 台设备".into())
+            );
+            assert_eq!(
+                outgoing_sync_outcome("文本", &[], &["PC".into()]),
+                (false, "同步文本至 PC 失败".into())
+            );
+            assert_eq!(
+                outgoing_sync_outcome("3 个文件", &["Mac".into()], &["PC".into()]),
+                (false, "同步3 个文件部分失败（1 成功，1 失败）".into())
+            );
+        }
     }
 }
 
@@ -351,12 +462,12 @@ impl ClipboardBridge {
     }
 }
 
-pub fn start(config: AppConfig, bridge: ClipboardBridge) -> Result<()> {
+pub fn start(config: AppConfig, bridge: ClipboardBridge, feedback: FeedbackReporter) -> Result<()> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    return desktop::start(config, bridge);
+    return desktop::start(config, bridge, feedback);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (config, bridge);
+        let _ = (config, bridge, feedback);
         bail!("当前平台不支持剪贴板同步")
     }
 }

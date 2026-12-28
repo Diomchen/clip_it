@@ -10,7 +10,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    config::{AppConfig, PairedDevice, ReceivePolicy, Settings},
+    config::{AppConfig, PairedDevice, ReceivePolicy, Settings, SyncFeedbackMode},
     discovery::Nearby,
     panel::{
         LocalView, html_escape, layout, open_browser, query_value, read_request, respond_action,
@@ -214,12 +214,19 @@ fn parse_settings(target: &str) -> Result<Settings> {
         Some("accept-all") => ReceivePolicy::AcceptAll,
         _ => bail!("接收策略无效"),
     };
+    let sync_feedback = match query_value(target, "feedback") {
+        None | Some("subtle") => SyncFeedbackMode::Subtle,
+        Some("notify") => SyncFeedbackMode::Notify,
+        Some("off") => SyncFeedbackMode::Off,
+        _ => bail!("同步反馈模式无效"),
+    };
     Ok(Settings {
         device_name,
         device_emoji,
         transfer_port: port,
         receive_policy,
         clipboard_sync: query_value(target, "clipboard") == Some("on"),
+        sync_feedback,
     })
 }
 
@@ -239,6 +246,18 @@ fn settings_page(settings: &Settings, token: &str) -> String {
         .replace(
             "__ALL_SELECTED__",
             selected(settings.receive_policy == ReceivePolicy::AcceptAll),
+        )
+        .replace(
+            "__FEEDBACK_SUBTLE_SELECTED__",
+            selected(settings.sync_feedback == SyncFeedbackMode::Subtle),
+        )
+        .replace(
+            "__FEEDBACK_NOTIFY_SELECTED__",
+            selected(settings.sync_feedback == SyncFeedbackMode::Notify),
+        )
+        .replace(
+            "__FEEDBACK_OFF_SELECTED__",
+            selected(settings.sync_feedback == SyncFeedbackMode::Off),
         )
         .replace(
             "__CLIPBOARD_CHECKED__",
@@ -302,6 +321,26 @@ mod tests {
         assert_eq!(settings.transfer_port, 43_123);
         assert_eq!(settings.receive_policy, ReceivePolicy::TrustedOnly);
         assert!(settings.clipboard_sync);
+        assert_eq!(settings.sync_feedback, SyncFeedbackMode::Subtle);
+
+        let notify = parse_settings(
+            "/save?token=x&name=Mac&emoji=%F0%9F%8D%8E&port=42490&policy=confirm&feedback=notify",
+        )
+        .unwrap();
+        assert_eq!(notify.sync_feedback, SyncFeedbackMode::Notify);
+
+        let off = parse_settings(
+            "/save?token=x&name=Mac&emoji=%F0%9F%8D%8E&port=42490&policy=confirm&feedback=off",
+        )
+        .unwrap();
+        assert_eq!(off.sync_feedback, SyncFeedbackMode::Off);
+
+        assert!(
+            parse_settings(
+                "/save?token=x&name=Mac&emoji=%F0%9F%8D%8E&port=42490&policy=confirm&feedback=loud"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -309,17 +348,20 @@ mod tests {
         let settings = Settings {
             device_name: "<A&B>".into(),
             clipboard_sync: false,
+            sync_feedback: SyncFeedbackMode::Notify,
             ..Settings::default()
         };
         let page = settings_page(&settings, "token123");
         assert!(page.contains("&lt;A&amp;B&gt;"));
         assert!(page.contains("token123"));
         assert!(page.contains("value=\"confirm\" selected"));
+        assert!(page.contains("value=\"notify\" selected"));
         assert!(page.contains("id=\"plot\""));
         assert!(page.contains("id=\"showSettings\""));
         assert!(!page.contains("__HEADER__"));
         assert!(!page.contains("__DEVICE_"));
         assert!(!page.contains("__TOKEN__"));
         assert!(!page.contains("__CLIPBOARD_"));
+        assert!(!page.contains("__FEEDBACK_"));
     }
 }

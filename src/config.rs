@@ -47,6 +47,8 @@ pub struct Settings {
     pub transfer_port: u16,
     pub receive_policy: ReceivePolicy,
     pub clipboard_sync: bool,
+    #[serde(default)]
+    pub sync_feedback: SyncFeedbackMode,
 }
 
 impl Default for Settings {
@@ -57,8 +59,21 @@ impl Default for Settings {
             transfer_port: TRANSFER_PORT,
             receive_policy: ReceivePolicy::Confirm,
             clipboard_sync: true,
+            sync_feedback: SyncFeedbackMode::Subtle,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncFeedbackMode {
+    /// Subtle tray icon badge/animation, tooltip, and menu status only.
+    #[default]
+    Subtle,
+    /// Subtle tray feedback plus brief, silent desktop notifications.
+    Notify,
+    /// Completely silent without tray icon animations or notifications.
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
@@ -656,6 +671,7 @@ mod tests {
         .unwrap();
         assert!(settings.device_name.is_empty());
         assert_eq!(settings.device_emoji, "📋");
+        assert_eq!(settings.sync_feedback, SyncFeedbackMode::Subtle);
 
         let identity: Identity = serde_json::from_str(
             r#"{"id":"00000000-0000-4000-8000-000000000001","name":"旧电脑","transfer_port":42490}"#,

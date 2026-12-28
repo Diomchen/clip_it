@@ -404,3 +404,101 @@ fn managed_receiver_requests_relaunch_on_port_change() {
     drop(stream);
     assert!(TcpStream::connect(original).is_err());
 }
+
+#[test]
+fn receiver_emits_sync_feedback_events_over_loopback_ipc() {
+    let mut fixture = Fixture::new();
+    let probe = hold_port();
+    let addr = probe.local_addr().unwrap();
+    fixture.receiver(addr.port());
+    drop(probe);
+
+    let feedback_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    feedback_socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let feedback_port = feedback_socket.local_addr().unwrap().port();
+    let token = Uuid::new_v4().simple().to_string();
+
+    let sender = serde_json::json!({"id": Uuid::new_v4(), "name": "MacBook"});
+    fs::write(
+        fixture.root.join("receiver/trusted-devices.json"),
+        serde_json::json!({"devices": [sender]}).to_string(),
+    )
+    .unwrap();
+
+    fixture.child = Some(
+        fixture
+            .cli("receiver")
+            .arg("serve")
+            .env("CLIP_IT_MANAGED_SERVICE", "1")
+            .env("CLIP_IT_TRAY_EVENT_PORT", feedback_port.to_string())
+            .env("CLIP_IT_TRAY_EVENT_TOKEN", &token)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let ping = serde_json::json!({"type":"ping","data":{
+        "version":4,"sender":sender
+    }});
+    loop {
+        if let Ok(probe_stream) = TcpStream::connect(addr)
+            && probe_stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .is_ok()
+            && let Ok(pong) = try_exchange(probe_stream, &ping)
+            && pong["message"] == "pong"
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "receiver did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let connect = || {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+    };
+
+    let transfer_id = Uuid::new_v4();
+    let start_req = serde_json::json!({"type":"file_transfer","data":{
+        "version":4, "sender":sender, "intent":"manual", "transfer_id":transfer_id,
+        "chunk_size":33554432,
+        "files":[{"relative_path":"photo.png","size":0,"modified_millis":0,"kind":"file"}]
+    }});
+    assert_eq!(exchange(connect(), start_req)["ok"], true);
+
+    let mut buf = [0_u8; 4096];
+    let (len, _) = feedback_socket.recv_from(&mut buf).unwrap();
+    let started: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
+    assert_eq!(started["token"], token);
+    assert_eq!(started["event"]["kind"]["state"], "started");
+    assert_eq!(started["event"]["direction"], "incoming");
+    assert!(
+        started["event"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("MacBook")
+    );
+
+    let complete_req = serde_json::json!({"type":"complete_transfer","data":{
+        "version":4,"sender":sender,"transfer_id":transfer_id
+    }});
+    assert_eq!(exchange(connect(), complete_req)["ok"], true);
+
+    let (len, _) = feedback_socket.recv_from(&mut buf).unwrap();
+    let succeeded: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
+    assert_eq!(succeeded["token"], token);
+    assert_eq!(succeeded["event"]["kind"]["state"], "succeeded");
+    assert!(
+        succeeded["event"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("MacBook")
+    );
+}
