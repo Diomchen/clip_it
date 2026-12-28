@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::{Read as _, Seek as _, Write as _},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,9 +11,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, mpsc},
     time,
 };
 use uuid::Uuid;
@@ -32,7 +33,9 @@ use crate::{
     },
 };
 
-const BUFFER_SIZE: usize = 1024 * 1024;
+const BUFFER_SIZE: usize = 512 * 1024;
+const BENCHMARK_BUFFER_SIZE: usize = 1024 * 1024;
+const PIPELINE_BUFFERS: usize = 4;
 const CHUNK_SIZE: u32 = 32 * 1024 * 1024;
 const PARALLEL_STREAMS: usize = 4;
 const MAX_BENCHMARK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -61,6 +64,8 @@ struct ReceiveSession {
     safe_entries: Vec<PathBuf>,
     transfer_root: PathBuf,
     resume_path: PathBuf,
+    resume_log_path: PathBuf,
+    resume_io: Arc<AsyncMutex<()>>,
     fingerprint: String,
     completed: HashSet<ChunkRange>,
 }
@@ -305,7 +310,12 @@ async fn receive_clipboard_text(
         return send_response(&mut stream, false, "未开启文字同步或设备尚未配对", 0, 0).await;
     }
 
-    if let Err(error) = clipboard.apply_text(&message.text) {
+    let clipboard = clipboard.clone();
+    let text = message.text.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || clipboard.apply_text(&text))
+        .await
+        .context("剪贴板写入任务异常退出")?
+    {
         send_response(
             &mut stream,
             false,
@@ -435,8 +445,15 @@ async fn prepare_receive_session(
     let transfer_root = download_dir.join(format!("Incoming-{}", manifest.transfer_id.simple()));
     fs::create_dir_all(&transfer_root).await?;
     let resume_path = transfer_root.join(".clipit-resume.json");
+    let resume_log_path = transfer_root.join(".clipit-resume.log");
     let fingerprint = manifest_fingerprint(&manifest)?;
-    let mut completed = load_resume(&resume_path, manifest.transfer_id, &fingerprint).await?;
+    let mut completed = load_resume(
+        &resume_path,
+        &resume_log_path,
+        manifest.transfer_id,
+        &fingerprint,
+    )
+    .await?;
 
     for (index, (entry, relative_path)) in manifest.files.iter().zip(&safe_entries).enumerate() {
         let destination = transfer_root.join(relative_path);
@@ -472,15 +489,19 @@ async fn prepare_receive_session(
         }
     }
 
-    let expected = expected_chunks(&manifest)
-        .into_iter()
-        .collect::<HashSet<_>>();
-    completed.retain(|chunk| expected.contains(chunk));
+    completed.retain(|chunk| {
+        manifest
+            .files
+            .get(chunk.file_index as usize)
+            .is_some_and(|entry| is_valid_chunk_range(entry, manifest.chunk_size, chunk))
+    });
     let session = ReceiveSession {
         manifest,
         safe_entries,
         transfer_root,
         resume_path,
+        resume_log_path,
+        resume_io: Arc::new(AsyncMutex::new(())),
         fingerprint,
         completed,
     };
@@ -490,6 +511,7 @@ async fn prepare_receive_session(
 
 async fn load_resume(
     path: &Path,
+    log_path: &Path,
     transfer_id: Uuid,
     fingerprint: &str,
 ) -> Result<HashSet<ChunkRange>> {
@@ -502,10 +524,27 @@ async fn load_resume(
     if state.transfer_id != transfer_id || state.fingerprint != fingerprint {
         return Ok(HashSet::new());
     }
-    Ok(state.completed.into_iter().collect())
+    let mut completed: HashSet<ChunkRange> = state.completed.into_iter().collect();
+    match fs::read(log_path).await {
+        Ok(log_bytes) => {
+            for line in log_bytes.split(|byte| *byte == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                // Ignore a truncated trailing record if the process crashed mid-append.
+                if let Ok(range) = serde_json::from_slice::<ChunkRange>(line) {
+                    completed.insert(range);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(completed)
 }
 
 async fn persist_resume(session: &ReceiveSession) -> Result<()> {
+    let _io_guard = session.resume_io.lock().await;
     let state = ResumeState {
         transfer_id: session.manifest.transfer_id,
         fingerprint: session.fingerprint.clone(),
@@ -514,6 +553,32 @@ async fn persist_resume(session: &ReceiveSession) -> Result<()> {
     let temporary = session.resume_path.with_extension("json.tmp");
     fs::write(&temporary, serde_json::to_vec(&state)?).await?;
     fs::rename(temporary, &session.resume_path).await?;
+    match fs::remove_file(&session.resume_log_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+async fn append_resume_chunk(
+    log_path: PathBuf,
+    resume_io: Arc<AsyncMutex<()>>,
+    range: ChunkRange,
+) -> Result<()> {
+    let mut line = serde_json::to_vec(&range)?;
+    line.push(b'\n');
+    let _io_guard = resume_io.lock().await;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        file.write_all(&line)?;
+        Ok(())
+    })
+    .await
+    .context("写入断点日志任务异常退出")??;
     Ok(())
 }
 
@@ -539,7 +604,7 @@ async fn receive_file_chunk(
         offset: chunk.offset,
         length: chunk.length,
     };
-    let (partial, entry_size) = {
+    let (partial, entry_size, resume_log_path, resume_io) = {
         let session = session.lock().await;
         if session.manifest.sender.id != chunk.sender.id {
             bail!("分块发送端与传输会话不匹配");
@@ -549,48 +614,37 @@ async fn receive_file_chunk(
             .files
             .get(chunk.file_index as usize)
             .context("分块文件索引无效")?;
-        if entry.kind != EntryKind::File
-            || !chunks_for_file(chunk.file_index, entry, session.manifest.chunk_size)
-                .contains(&range)
-        {
+        if !is_valid_chunk_range(entry, session.manifest.chunk_size, &range) {
             bail!("分块范围无效");
         }
         let destination = session
             .transfer_root
             .join(&session.safe_entries[chunk.file_index as usize]);
-        (partial_path(&destination)?, entry.size)
+        (
+            partial_path(&destination)?,
+            entry.size,
+            session.resume_log_path.clone(),
+            Arc::clone(&session.resume_io),
+        )
     };
     if chunk.offset + u64::from(chunk.length) > entry_size {
         bail!("分块超出文件范围");
     }
 
-    let mut output = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&partial)
-        .await?;
-    output.seek(std::io::SeekFrom::Start(chunk.offset)).await?;
-    let mut remaining = u64::from(chunk.length);
-    let mut buffer = vec![0_u8; BUFFER_SIZE];
-    let mut hasher = blake3::Hasher::new();
-    while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
-        stream.read_exact(&mut buffer[..wanted]).await?;
-        output.write_all(&buffer[..wanted]).await?;
-        hasher.update(&buffer[..wanted]);
-        remaining -= wanted as u64;
-    }
-    output.flush().await?;
+    let computed_hash =
+        stream_chunk_to_disk(&mut stream, partial, chunk.offset, chunk.length).await?;
     let mut expected_hash = [0_u8; 32];
     stream.read_exact(&mut expected_hash).await?;
-    if hasher.finalize().as_bytes() != &expected_hash {
+    if computed_hash != expected_hash {
         send_response(&mut stream, false, "分块完整性校验失败", 0, 0).await?;
         bail!("分块完整性校验失败");
     }
-    {
+    let inserted = {
         let mut session = session.lock().await;
-        session.completed.insert(range);
-        persist_resume(&session).await?;
+        session.completed.insert(range.clone())
+    };
+    if inserted {
+        append_resume_chunk(resume_log_path, resume_io, range).await?;
     }
     send_response(
         &mut stream,
@@ -600,6 +654,66 @@ async fn receive_file_chunk(
         u64::from(chunk.length),
     )
     .await
+}
+
+async fn stream_chunk_to_disk(
+    stream: &mut TcpStream,
+    partial: PathBuf,
+    offset: u64,
+    length: u32,
+) -> Result<[u8; 32]> {
+    let slice_size = (length as usize).clamp(1, BUFFER_SIZE);
+    let pool_size = if (length as usize) <= slice_size {
+        1
+    } else {
+        PIPELINE_BUFFERS
+    };
+    let (data_tx, mut data_rx) = mpsc::channel::<(Vec<u8>, usize)>(pool_size);
+    let (return_tx, mut return_rx) = mpsc::channel::<Vec<u8>>(pool_size);
+    for _ in 0..pool_size {
+        let _ = return_tx.try_send(vec![0_u8; slice_size]);
+    }
+
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+        let mut output = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&partial)?;
+        output.seek(std::io::SeekFrom::Start(offset))?;
+        let mut hasher = blake3::Hasher::new();
+        while let Some((buffer, valid)) = data_rx.blocking_recv() {
+            output.write_all(&buffer[..valid])?;
+            hasher.update(&buffer[..valid]);
+            let _ = return_tx.blocking_send(buffer);
+        }
+        output.flush()?;
+        Ok(*hasher.finalize().as_bytes())
+    });
+
+    let mut remaining = u64::from(length);
+    let mut read_error: Option<anyhow::Error> = None;
+    while remaining > 0 {
+        let wanted = usize::try_from(remaining.min(slice_size as u64))?;
+        let Some(mut buffer) = return_rx.recv().await else {
+            break;
+        };
+        if let Err(error) = stream.read_exact(&mut buffer[..wanted]).await {
+            read_error = Some(error.into());
+            break;
+        }
+        if data_tx.send((buffer, wanted)).await.is_err() {
+            break;
+        }
+        remaining -= wanted as u64;
+    }
+    drop(data_tx);
+    drop(return_rx);
+
+    let write_result = writer_task.await.context("分块写入任务异常退出")?;
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    write_result
 }
 
 async fn complete_transfer(
@@ -625,11 +739,7 @@ async fn complete_transfer(
         if session.manifest.sender.id != message.sender.id {
             bail!("发送端与传输会话不匹配");
         }
-        let expected = expected_chunks(&session.manifest);
-        if expected
-            .iter()
-            .any(|chunk| !session.completed.contains(chunk))
-        {
+        if !all_chunks_completed(&session.manifest, &session.completed) {
             send_response(&mut stream, false, "仍有分块未完成", 0, 0).await?;
             return Ok(());
         }
@@ -647,6 +757,7 @@ async fn complete_transfer(
             bytes += entry.size;
         }
         let _ = fs::remove_file(&session.resume_path).await;
+        let _ = fs::remove_file(&session.resume_log_path).await;
         let clipboard_paths = if session.manifest.intent == TransferIntent::Clipboard {
             clipboard_root_paths(&session.transfer_root, &session.safe_entries)
         } else {
@@ -656,10 +767,11 @@ async fn complete_transfer(
     };
     registry.sessions.lock().await.remove(&message.transfer_id);
     if !clipboard_paths.is_empty() {
-        if let Err(error) = clipboard.apply_files(&clipboard_paths) {
-            eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}");
-        } else {
-            println!("已将接收的文件写入系统剪贴板，可直接粘贴");
+        let clipboard = clipboard.clone();
+        match tokio::task::spawn_blocking(move || clipboard.apply_files(&clipboard_paths)).await {
+            Ok(Err(error)) => eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}"),
+            Err(error) => eprintln!("文件已接收，但剪贴板写入任务异常退出: {error}"),
+            Ok(Ok(())) => println!("已将接收的文件写入系统剪贴板，可直接粘贴"),
         }
     }
     send_response(
@@ -689,9 +801,9 @@ async fn receive_benchmark(mut stream: TcpStream, message: BenchmarkRequest) -> 
     send_response(&mut stream, true, "ready", 0, 0).await?;
     let started = Instant::now();
     let mut remaining = message.bytes;
-    let mut buffer = vec![0_u8; BUFFER_SIZE];
+    let mut buffer = vec![0_u8; BENCHMARK_BUFFER_SIZE];
     while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
+        let wanted = usize::try_from(remaining.min(BENCHMARK_BUFFER_SIZE as u64))?;
         stream.read_exact(&mut buffer[..wanted]).await?;
         remaining -= wanted as u64;
     }
@@ -799,8 +911,15 @@ pub async fn send_paths_with_intent(
     sender: &Identity,
     intent: TransferIntent,
 ) -> Result<TransferReceipt> {
-    let sources = Arc::new(build_sources(paths)?);
-    let transfer_id = build_transfer_id(&sources, sender);
+    let owned_paths = paths.to_vec();
+    let sender_clone = sender.clone();
+    let (sources, transfer_id) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let sources = build_sources(&owned_paths)?;
+        let transfer_id = build_transfer_id(&sources, &sender_clone);
+        Ok((Arc::new(sources), transfer_id))
+    })
+    .await
+    .context("扫描发送文件任务异常退出")??;
     let manifest = Manifest {
         version: PROTOCOL_VERSION,
         sender: sender_identity(sender),
@@ -911,24 +1030,14 @@ async fn send_file_chunk(
         }),
     )
     .await?;
-    let mut input = fs::File::open(&source.source_path).await?;
-    input.seek(std::io::SeekFrom::Start(chunk.offset)).await?;
-    let mut remaining = u64::from(chunk.length);
-    let mut buffer = vec![0_u8; BUFFER_SIZE];
-    let mut hasher = blake3::Hasher::new();
-    while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
-        let read = input.read(&mut buffer[..wanted]).await?;
-        if read == 0 {
-            bail!("文件在传输期间被截短: {}", source.source_path.display());
-        }
-        time::timeout(Duration::from_secs(60), stream.write_all(&buffer[..read]))
-            .await
-            .context("发送分块超时")??;
-        hasher.update(&buffer[..read]);
-        remaining -= read as u64;
-    }
-    stream.write_all(hasher.finalize().as_bytes()).await?;
+    let hash = stream_chunk_from_disk(
+        &mut stream,
+        source.source_path.clone(),
+        chunk.offset,
+        chunk.length,
+    )
+    .await?;
+    stream.write_all(&hash).await?;
     stream.flush().await?;
     let response: Response = time::timeout(Duration::from_secs(60), read_json(&mut stream))
         .await
@@ -937,6 +1046,70 @@ async fn send_file_chunk(
         bail!("接收端拒绝分块: {}", response.message);
     }
     Ok(())
+}
+
+async fn stream_chunk_from_disk(
+    stream: &mut TcpStream,
+    source_path: PathBuf,
+    offset: u64,
+    length: u32,
+) -> Result<[u8; 32]> {
+    let slice_size = (length as usize).clamp(1, BUFFER_SIZE);
+    let pool_size = if (length as usize) <= slice_size {
+        1
+    } else {
+        PIPELINE_BUFFERS
+    };
+    let (data_tx, mut data_rx) = mpsc::channel::<(Vec<u8>, usize)>(pool_size);
+    let (return_tx, mut return_rx) = mpsc::channel::<Vec<u8>>(pool_size);
+    for _ in 0..pool_size {
+        let _ = return_tx.try_send(vec![0_u8; slice_size]);
+    }
+
+    let reader_task = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+        let mut input = std::fs::File::open(&source_path)?;
+        input.seek(std::io::SeekFrom::Start(offset))?;
+        let mut remaining = u64::from(length);
+        let mut hasher = blake3::Hasher::new();
+        while remaining > 0 {
+            let Some(mut buffer) = return_rx.blocking_recv() else {
+                break;
+            };
+            let wanted = usize::try_from(remaining.min(buffer.len() as u64))?;
+            let read = input.read(&mut buffer[..wanted])?;
+            if read == 0 {
+                bail!("文件在传输期间被截短: {}", source_path.display());
+            }
+            hasher.update(&buffer[..read]);
+            remaining -= read as u64;
+            if data_tx.blocking_send((buffer, read)).is_err() {
+                break;
+            }
+        }
+        Ok(*hasher.finalize().as_bytes())
+    });
+
+    let mut write_error: Option<anyhow::Error> = None;
+    while let Some((buffer, valid)) = data_rx.recv().await {
+        if let Err(error) =
+            time::timeout(Duration::from_secs(60), stream.write_all(&buffer[..valid]))
+                .await
+                .context("发送分块超时")
+                .and_then(|res| res.map_err(anyhow::Error::from))
+        {
+            write_error = Some(error);
+            break;
+        }
+        let _ = return_tx.send(buffer).await;
+    }
+    drop(data_rx);
+    drop(return_tx);
+
+    let read_result = reader_task.await.context("分块读取任务异常退出")?;
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    read_result
 }
 
 pub async fn run_benchmark(
@@ -987,10 +1160,10 @@ async fn run_benchmark_stream(target: SocketAddr, bytes: u64, sender: &Identity)
     if !ready.ok {
         bail!("接收端拒绝基准测试: {}", ready.message);
     }
-    let buffer = vec![0_u8; BUFFER_SIZE];
+    let buffer = vec![0_u8; BENCHMARK_BUFFER_SIZE];
     let mut remaining = bytes;
     while remaining > 0 {
-        let length = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
+        let length = usize::try_from(remaining.min(BENCHMARK_BUFFER_SIZE as u64))?;
         stream.write_all(&buffer[..length]).await?;
         remaining -= length as u64;
     }
@@ -1154,6 +1327,39 @@ fn build_transfer_id(sources: &[SourceEntry], sender: &Identity) -> Uuid {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
+}
+
+fn is_valid_chunk_range(entry: &FileEntry, chunk_size: u32, range: &ChunkRange) -> bool {
+    if entry.kind != EntryKind::File || entry.size == 0 || chunk_size == 0 {
+        return false;
+    }
+    if range.offset >= entry.size || !range.offset.is_multiple_of(u64::from(chunk_size)) {
+        return false;
+    }
+    let expected_length = (entry.size - range.offset).min(u64::from(chunk_size)) as u32;
+    range.length == expected_length
+}
+
+fn all_chunks_completed(manifest: &Manifest, completed: &HashSet<ChunkRange>) -> bool {
+    for (index, entry) in manifest.files.iter().enumerate() {
+        if entry.kind != EntryKind::File || entry.size == 0 {
+            continue;
+        }
+        let mut offset = 0_u64;
+        while offset < entry.size {
+            let length = (entry.size - offset).min(u64::from(manifest.chunk_size)) as u32;
+            let range = ChunkRange {
+                file_index: index as u32,
+                offset,
+                length,
+            };
+            if !completed.contains(&range) {
+                return false;
+            }
+            offset += u64::from(length);
+        }
+    }
+    true
 }
 
 fn expected_chunks(manifest: &Manifest) -> Vec<ChunkRange> {
@@ -1485,5 +1691,269 @@ mod tests {
             clipboard_root_paths(root, &paths),
             vec![root.join("folder"), root.join("single.bin")]
         );
+    }
+
+    #[test]
+    fn validates_chunk_ranges_in_constant_time() {
+        let entry = FileEntry {
+            relative_path: "video.mp4".into(),
+            size: u64::from(CHUNK_SIZE) * 2 + 17,
+            modified_millis: 0,
+            kind: EntryKind::File,
+        };
+        assert!(is_valid_chunk_range(
+            &entry,
+            CHUNK_SIZE,
+            &ChunkRange {
+                file_index: 0,
+                offset: 0,
+                length: CHUNK_SIZE,
+            }
+        ));
+        assert!(is_valid_chunk_range(
+            &entry,
+            CHUNK_SIZE,
+            &ChunkRange {
+                file_index: 0,
+                offset: u64::from(CHUNK_SIZE) * 2,
+                length: 17,
+            }
+        ));
+        // Misaligned offset
+        assert!(!is_valid_chunk_range(
+            &entry,
+            CHUNK_SIZE,
+            &ChunkRange {
+                file_index: 0,
+                offset: 1024,
+                length: CHUNK_SIZE,
+            }
+        ));
+        // Wrong length for final chunk
+        assert!(!is_valid_chunk_range(
+            &entry,
+            CHUNK_SIZE,
+            &ChunkRange {
+                file_index: 0,
+                offset: u64::from(CHUNK_SIZE) * 2,
+                length: 16,
+            }
+        ));
+        // Directory entry is never chunked
+        let dir = FileEntry {
+            relative_path: "folder".into(),
+            size: 0,
+            modified_millis: 0,
+            kind: EntryKind::Directory,
+        };
+        assert!(!is_valid_chunk_range(
+            &dir,
+            CHUNK_SIZE,
+            &ChunkRange {
+                file_index: 0,
+                offset: 0,
+                length: 0,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn append_only_resume_journal_recovers_and_ignores_truncated_tail() {
+        let root = std::env::temp_dir().join(format!("clip-it-journal-test-{}", Uuid::new_v4()));
+        let chunk_size = 1024 * 1024_u32;
+        let chunk_count = 64_u64;
+        let manifest = Manifest {
+            version: PROTOCOL_VERSION,
+            sender: SenderIdentity {
+                id: Uuid::new_v4(),
+                name: "sender".into(),
+            },
+            intent: TransferIntent::Manual,
+            transfer_id: Uuid::new_v4(),
+            chunk_size,
+            files: vec![FileEntry {
+                relative_path: "huge.bin".into(),
+                size: chunk_count * u64::from(chunk_size),
+                modified_millis: 1,
+                kind: EntryKind::File,
+            }],
+        };
+        let session =
+            prepare_receive_session(&root, manifest.clone(), vec![PathBuf::from("huge.bin")])
+                .await
+                .unwrap();
+        let (log_path, resume_io) = {
+            let guard = session.lock().await;
+            (guard.resume_log_path.clone(), Arc::clone(&guard.resume_io))
+        };
+        for i in 0..chunk_count {
+            let range = ChunkRange {
+                file_index: 0,
+                offset: i * u64::from(chunk_size),
+                length: chunk_size,
+            };
+            append_resume_chunk(log_path.clone(), Arc::clone(&resume_io), range)
+                .await
+                .unwrap();
+        }
+        // Simulate a crash mid-append with a truncated trailing JSON line.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            file.write_all(br#"{"file_index":0,"off"#).unwrap();
+        }
+        let log_size = std::fs::metadata(&log_path).unwrap().len();
+        assert!(
+            log_size < chunk_count * 128,
+            "resume journal should grow linearly, got {log_size} bytes"
+        );
+
+        let resumed = prepare_receive_session(&root, manifest, vec![PathBuf::from("huge.bin")])
+            .await
+            .unwrap();
+        assert_eq!(resumed.lock().await.completed.len(), chunk_count as usize);
+        assert!(
+            !log_path.exists(),
+            "compaction on session resume should remove the replayed journal"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn large_multichunk_transfer_streams_without_blocking_runtime() {
+        let root = std::env::temp_dir().join(format!("clip-it-large-test-{}", Uuid::new_v4()));
+        let source_dir = root.join("src");
+        let download_dir = root.join("incoming");
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&download_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        // Create a multi-chunk file (~34 MiB > 32 MiB CHUNK_SIZE) and a 4 MiB image-like file.
+        let large_path = source_dir.join("large-archive.bin");
+        let image_path = source_dir.join("photo-4k.png");
+        let large_len = CHUNK_SIZE as usize + 2 * 1024 * 1024 + 137;
+        let image_len = 4 * 1024 * 1024 + 19;
+
+        let write_pattern = |path: &Path, len: usize, seed: u8| -> blake3::Hash {
+            let mut file = std::fs::File::create(path).unwrap();
+            let mut hasher = blake3::Hasher::new();
+            let mut block = vec![0_u8; 256 * 1024];
+            let mut remaining = len;
+            let mut counter = seed;
+            while remaining > 0 {
+                let n = remaining.min(block.len());
+                for (i, byte) in block[..n].iter_mut().enumerate() {
+                    *byte = counter.wrapping_add((i % 251) as u8);
+                }
+                counter = counter.wrapping_add(17);
+                file.write_all(&block[..n]).unwrap();
+                hasher.update(&block[..n]);
+                remaining -= n;
+            }
+            hasher.finalize()
+        };
+        let expected_large_hash = write_pattern(&large_path, large_len, 3);
+        let expected_image_hash = write_pattern(&image_path, image_len, 91);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver_identity = Identity {
+            id: Uuid::new_v4(),
+            name: "Receiver".into(),
+            emoji: "💻".into(),
+            transfer_port: addr.port(),
+        };
+        let receiver_config = AppConfig {
+            config_dir: config_dir.clone(),
+            identity: receiver_identity,
+            download_dir: download_dir.clone(),
+            settings: crate::config::Settings::default(),
+            trusted_devices: TrustedDevices::load(config_dir.join("trusted-devices.json")).unwrap(),
+            paired_devices: PairedDevices::load(config_dir.join("paired-devices.json")).unwrap(),
+        };
+        let registry = TransferRegistry::default();
+        let server_registry = registry.clone();
+        let server = tokio::spawn(async move {
+            let _ = receive_loop(
+                &listener,
+                &server_registry,
+                receiver_config,
+                ReceivePolicy::AcceptAll,
+                ClipboardBridge::new(),
+            )
+            .await;
+        });
+
+        // Monitor Tokio runtime responsiveness while transferring large payloads.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let ticker = tokio::spawn(async move {
+            let mut max_gap = Duration::ZERO;
+            let mut ticks = 0_u32;
+            let mut last = Instant::now();
+            while !done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                time::sleep(Duration::from_millis(10)).await;
+                let now = Instant::now();
+                max_gap = max_gap.max(now.duration_since(last));
+                last = now;
+                ticks += 1;
+            }
+            (ticks, max_gap)
+        });
+
+        let sender_identity = Identity {
+            id: Uuid::new_v4(),
+            name: "Sender".into(),
+            emoji: "🚀".into(),
+            transfer_port: 42_490,
+        };
+        let receipt = send_paths(addr, &[large_path, image_path], &sender_identity)
+            .await
+            .unwrap();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_ticks, max_gap) = ticker.await.unwrap();
+        server.abort();
+
+        assert_eq!(receipt.files, 2);
+        assert_eq!(receipt.bytes, (large_len + image_len) as u64);
+        assert!(
+            max_gap < Duration::from_millis(500),
+            "Tokio runtime stalled for {max_gap:?} during large transfer"
+        );
+
+        let transfer_dir = std::fs::read_dir(&download_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(!transfer_dir.join(".clipit-resume.json").exists());
+        assert!(!transfer_dir.join(".clipit-resume.log").exists());
+
+        let hash_file = |path: &Path| -> blake3::Hash {
+            let mut file = std::fs::File::open(path).unwrap();
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0_u8; 256 * 1024];
+            loop {
+                let n = file.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hasher.finalize()
+        };
+        assert_eq!(
+            hash_file(&transfer_dir.join("large-archive.bin")),
+            expected_large_hash
+        );
+        assert_eq!(
+            hash_file(&transfer_dir.join("photo-4k.png")),
+            expected_image_hash
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
