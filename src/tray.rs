@@ -115,6 +115,7 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
     let mut startup_check = true;
     let mut retry_update_at = None;
     let mut next_health_check = Instant::now() + Duration::from_secs(1);
+    let mut health_check_in_flight = false;
     let runtime = tokio::runtime::Handle::current();
 
     event_loop.run(move |event, _, control_flow| {
@@ -158,7 +159,8 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
                             transition,
                         );
                     }
-                    if let Some(pid) = pid {
+                    if !health_check_in_flight && let Some(pid) = pid {
+                        health_check_in_flight = true;
                         let identity = current_config.identity.clone();
                         let proxy = health_proxy.clone();
                         runtime.spawn(async move {
@@ -173,6 +175,7 @@ pub fn run(config: AppConfig, instance_guard: TcpListener) -> Result<()> {
                 apply_feedback_transition(tray_icon.as_ref(), &sync_status, &feedback, transition);
             }
             Event::UserEvent(UserEvent::Health(pid, ready)) => {
+                health_check_in_flight = false;
                 if service.child.as_ref().map(Child::id) == Some(pid)
                     && service.health(ready, &mut current_config, &status)
                 {
@@ -457,7 +460,13 @@ impl Service {
             // Allow a full minute for bind retries, but also recover a hung
             // first start. Never terminate an unrelated owner of the port.
             if self.missed >= if self.was_ready { 3 } else { 30 } {
-                self.restart(config, status);
+                if self.failures == 0 {
+                    self.failures = 1;
+                    self.restart(config, status);
+                } else {
+                    self.stop();
+                    self.schedule_retry(status);
+                }
                 return true;
             }
             false
