@@ -134,6 +134,8 @@ mod desktop {
             .context("启动剪贴板监听线程失败")?;
 
         tokio::spawn(async move {
+            const UDP_FALLBACK_COOLDOWN: Duration = Duration::from_secs(15);
+            let mut last_udp_fallback: Option<Instant> = None;
             while let Some(mut event) = receiver.recv().await {
                 // Keep only the newest clipboard event while a previous network
                 // discovery/transfer is in progress.
@@ -142,17 +144,28 @@ mod desktop {
                 }
                 // Re-check consent before each queued copy, including after a
                 // long transfer.
-                if config.reload_settings().is_err() || !config.settings.clipboard_sync {
+                let mut refreshed = config.clone();
+                let Ok(Ok((refreshed, paired_ids))) =
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        refreshed.reload_settings()?;
+                        let paired_ids = if refreshed.settings.clipboard_sync {
+                            refreshed
+                                .paired_devices
+                                .list()?
+                                .into_iter()
+                                .map(|d| d.id)
+                                .collect::<HashSet<_>>()
+                        } else {
+                            HashSet::new()
+                        };
+                        Ok((refreshed, paired_ids))
+                    })
+                    .await
+                else {
                     continue;
-                }
-                let paired_ids = match config.paired_devices.list() {
-                    Ok(devices) => devices.into_iter().map(|d| d.id).collect::<HashSet<_>>(),
-                    Err(error) => {
-                        eprintln!("读取配对设备失败: {error:#}");
-                        continue;
-                    }
                 };
-                if paired_ids.is_empty() {
+                config = refreshed;
+                if !config.settings.clipboard_sync || paired_ids.is_empty() {
                     continue;
                 }
                 let (item_kind, item_label) = match &event {
@@ -161,8 +174,12 @@ mod desktop {
                         (SyncItemKind::Files, format!("{} 个文件", paths.len()))
                     }
                 };
+                let fallback_duration = match last_udp_fallback {
+                    Some(at) if at.elapsed() < UDP_FALLBACK_COOLDOWN => Duration::ZERO,
+                    _ => Duration::from_millis(1400),
+                };
                 let discovery = Discovery::new(&config);
-                let peers = match discovery.peers(Duration::from_millis(1400)).await {
+                let peers = match discovery.paired_peers(fallback_duration).await {
                     Ok(peers) => peers,
                     Err(error) => {
                         eprintln!("自动同步剪贴板时发现设备失败: {error:#}");
@@ -174,6 +191,9 @@ mod desktop {
                         continue;
                     }
                 };
+                if !fallback_duration.is_zero() && peers.len() < paired_ids.len() {
+                    last_udp_fallback = Some(Instant::now());
+                }
                 let targets = peers
                     .into_iter()
                     .filter(|peer| {

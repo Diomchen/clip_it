@@ -454,7 +454,7 @@ fn validate_settings(settings: &Settings) -> Result<()> {
 }
 
 impl TrustedDevices {
-    fn load(path: PathBuf) -> Result<Self> {
+    pub(crate) fn load(path: PathBuf) -> Result<Self> {
         let store = Self {
             path: Arc::new(path),
         };
