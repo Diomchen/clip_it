@@ -2,7 +2,7 @@ const token = '__TOKEN__';
 const $ = selector => document.querySelector(selector);
 const settings = $('#settings'), nearby = $('#nearbyPanel'), plot = $('#plot');
 const portrait = matchMedia('(max-width: 680px) and (max-aspect-ratio: 4/5)');
-let busy = '', sending = false, finished = false, failed = false, poll;
+let busy = '', sending = false, finished = false, failed = false, poll, timer, retryDelay = 1800;
 let local, current = [], selected, shown = [], lastRender = '', locatedId;
 
 function note(text, error = false, el = nearby.open ? $('#listStatus') : $('#status')) {
@@ -22,7 +22,7 @@ async function api(path, args = '', method = 'POST', signal) {
 
 function finish(message) {
   finished = true;
-  clearInterval(timer);
+  clearTimeout(timer);
   $('dialog[open]')?.close();
   const section = document.createElement('section');
   section.setAttribute('role', 'status');
@@ -175,7 +175,7 @@ function renderDock() {
   const action = $('#action');
   let label, click;
   if (failed) {
-    label = '重新检查'; click = refresh;
+    label = '重新检查'; click = () => { retryDelay = 1800; refresh(); };
   } else if (!selected) {
     label = '按 IP 查找'; click = findByIP;
   } else if (settings && online && !selected.connected) {
@@ -238,6 +238,7 @@ async function refresh() {
     if (poll !== request) return;
     if (failed) note('已重新连接');
     failed = false;
+    retryDelay = 1800;
     local = {name:data.localName, platform:data.platform, addr:data.localAddr, port:data.port, online:!settings || data.ready};
     current = settings ? data.devices : data.peers;
     if (!settings) {
@@ -253,6 +254,7 @@ async function refresh() {
   } catch {
     if (poll !== request) return;
     failed = true;
+    retryDelay = Math.min(retryDelay * 2, 15000);
     local ??= {name:'本机', online:false};
     note('无法连接本地页面服务，请重新打开此面板。', true);
   } finally {
@@ -260,8 +262,18 @@ async function refresh() {
     if (poll === request) {
       poll = null;
       renderDevices();
+      scheduleRefresh();
     }
   }
+}
+
+function scheduleRefresh() {
+  if (finished) return;
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (document.hidden) scheduleRefresh();
+    else refresh();
+  }, failed ? retryDelay : 1800);
 }
 
 async function run(kind, task, target) {
@@ -337,5 +349,13 @@ if (settings) {
   };
 }
 refresh();
-const timer = setInterval(() => { if (!document.hidden) refresh(); }, 1800);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    retryDelay = 1800;
+    refresh();
+  }
+});
+window.addEventListener('online', () => {
+  retryDelay = 1800;
+  refresh();
+});

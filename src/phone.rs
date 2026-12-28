@@ -145,6 +145,13 @@ pub struct PhoneShare {
     pub zip_available: bool,
     downloads: Arc<AtomicU64>,
     last_activity: Arc<Mutex<Instant>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PhoneShare {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl PhoneShare {
@@ -177,13 +184,14 @@ impl PhoneShare {
             downloads: Arc::clone(&downloads),
             last_activity: Arc::clone(&last_activity),
         });
-        tokio::spawn(serve(listener, context));
+        let task = tokio::spawn(serve(listener, context));
         Ok(Self {
             url,
             qr_svg,
             zip_available,
             downloads,
             last_activity,
+            task,
         })
     }
 
@@ -279,6 +287,7 @@ async fn serve(listener: TcpListener, context: Arc<ShareContext>) {
 }
 
 async fn handle(mut stream: TcpStream, context: &ShareContext) -> Result<()> {
+    crate::transfer::configure_tcp_stream(&stream);
     let head = read_request(&mut stream).await?;
     let target = head
         .lines()

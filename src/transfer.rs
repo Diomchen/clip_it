@@ -37,6 +37,31 @@ const CHUNK_SIZE: u32 = 32 * 1024 * 1024;
 const PARALLEL_STREAMS: usize = 4;
 const MAX_BENCHMARK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(120);
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const CHUNK_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(900);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CHUNK_MAX_ATTEMPTS: u32 = 3;
+const CHUNK_RETRY_BASE: Duration = Duration::from_millis(250);
+const CHUNK_RETRY_MAX: Duration = Duration::from_secs(2);
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+pub(crate) fn backoff_delay(attempt: u32, base: Duration, max: Duration) -> Duration {
+    let shift = attempt.min(10);
+    let factor = 1_u32 << shift;
+    base.saturating_mul(factor).min(max)
+}
+
+pub(crate) fn configure_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
 
 #[derive(Debug)]
 pub struct TransferReceipt {
@@ -63,6 +88,7 @@ struct ReceiveSession {
     resume_path: PathBuf,
     fingerprint: String,
     completed: HashSet<ChunkRange>,
+    last_activity: Instant,
 }
 
 #[derive(Clone)]
@@ -135,7 +161,7 @@ async fn receive_one(
     clipboard: &ClipboardBridge,
     registry: &TransferRegistry,
 ) -> Result<()> {
-    stream.set_nodelay(true)?;
+    configure_tcp_stream(&stream);
     let request: Request = time::timeout(Duration::from_secs(10), read_json(&mut stream))
         .await
         .context("等待传输请求超时")??;
@@ -173,8 +199,16 @@ pub async fn local_ready(identity: &Identity, pid: Option<u32>) -> bool {
 }
 
 pub async fn probe(target: SocketAddr, sender: &Identity) -> Result<Pong> {
-    time::timeout(Duration::from_millis(900), async {
-        let mut stream = connect(target).await?;
+    probe_with_timeout(target, sender, PROBE_TIMEOUT).await
+}
+
+pub async fn probe_with_timeout(
+    target: SocketAddr,
+    sender: &Identity,
+    timeout: Duration,
+) -> Result<Pong> {
+    time::timeout(timeout, async {
+        let mut stream = connect_with_timeout(target, timeout).await?;
         write_json(
             &mut stream,
             &Request::Ping(Ping {
@@ -210,7 +244,7 @@ async fn receive_ping(mut stream: TcpStream, devices: &DeviceStores, message: Pi
             .iter()
             .any(|d| d.id == message.sender.id)
     };
-    write_json(
+    write_json_timeout(
         &mut stream,
         &Pong {
             ok: true,
@@ -223,6 +257,7 @@ async fn receive_ping(mut stream: TcpStream, devices: &DeviceStores, message: Pi
             paired: Some(paired),
             clipboard_sync: Some(devices.clipboard_sync),
         },
+        CONTROL_IO_TIMEOUT,
     )
     .await
 }
@@ -404,12 +439,13 @@ async fn receive_files(
             .collect::<Vec<_>>()
     };
     let transfer_id = session.lock().await.manifest.transfer_id;
+    prune_stale_sessions(registry, SESSION_IDLE_TIMEOUT).await;
     registry
         .sessions
         .lock()
         .await
         .insert(transfer_id, Arc::clone(&session));
-    write_json(
+    write_json_timeout(
         &mut stream,
         &Response {
             ok: true,
@@ -423,8 +459,33 @@ async fn receive_files(
             missing_chunks,
             elapsed_micros: 0,
         },
+        CONTROL_IO_TIMEOUT,
     )
     .await
+}
+
+async fn prune_stale_sessions(registry: &TransferRegistry, max_idle: Duration) {
+    let entries: Vec<(Uuid, Arc<AsyncMutex<ReceiveSession>>)> = registry
+        .sessions
+        .lock()
+        .await
+        .iter()
+        .map(|(id, session)| (*id, Arc::clone(session)))
+        .collect();
+    let mut expired = Vec::new();
+    for (id, session) in entries {
+        if let Ok(guard) = session.try_lock()
+            && guard.last_activity.elapsed() > max_idle
+        {
+            expired.push(id);
+        }
+    }
+    if !expired.is_empty() {
+        let mut sessions = registry.sessions.lock().await;
+        for id in expired {
+            sessions.remove(&id);
+        }
+    }
 }
 
 async fn prepare_receive_session(
@@ -483,6 +544,7 @@ async fn prepare_receive_session(
         resume_path,
         fingerprint,
         completed,
+        last_activity: Instant::now(),
     };
     persist_resume(&session).await?;
     Ok(Arc::new(AsyncMutex::new(session)))
@@ -518,9 +580,18 @@ async fn persist_resume(session: &ReceiveSession) -> Result<()> {
 }
 
 async fn receive_file_chunk(
+    stream: TcpStream,
+    registry: &TransferRegistry,
+    chunk: FileChunk,
+) -> Result<()> {
+    receive_file_chunk_with_timeout(stream, registry, chunk, CHUNK_IO_TIMEOUT).await
+}
+
+async fn receive_file_chunk_with_timeout(
     mut stream: TcpStream,
     registry: &TransferRegistry,
     chunk: FileChunk,
+    io_timeout: Duration,
 ) -> Result<()> {
     if chunk.version != PROTOCOL_VERSION {
         send_response(&mut stream, false, "协议版本不兼容", 0, 0).await?;
@@ -540,7 +611,8 @@ async fn receive_file_chunk(
         length: chunk.length,
     };
     let (partial, entry_size) = {
-        let session = session.lock().await;
+        let mut session = session.lock().await;
+        session.last_activity = Instant::now();
         if session.manifest.sender.id != chunk.sender.id {
             bail!("分块发送端与传输会话不匹配");
         }
@@ -575,20 +647,25 @@ async fn receive_file_chunk(
     let mut hasher = blake3::Hasher::new();
     while remaining > 0 {
         let wanted = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
-        stream.read_exact(&mut buffer[..wanted]).await?;
+        time::timeout(io_timeout, stream.read_exact(&mut buffer[..wanted]))
+            .await
+            .context("接收分块数据超时")??;
         output.write_all(&buffer[..wanted]).await?;
         hasher.update(&buffer[..wanted]);
         remaining -= wanted as u64;
     }
     output.flush().await?;
     let mut expected_hash = [0_u8; 32];
-    stream.read_exact(&mut expected_hash).await?;
+    time::timeout(io_timeout, stream.read_exact(&mut expected_hash))
+        .await
+        .context("接收分块校验值超时")??;
     if hasher.finalize().as_bytes() != &expected_hash {
         send_response(&mut stream, false, "分块完整性校验失败", 0, 0).await?;
         bail!("分块完整性校验失败");
     }
     {
         let mut session = session.lock().await;
+        session.last_activity = Instant::now();
         session.completed.insert(range);
         persist_resume(&session).await?;
     }
@@ -692,11 +769,13 @@ async fn receive_benchmark(mut stream: TcpStream, message: BenchmarkRequest) -> 
     let mut buffer = vec![0_u8; BUFFER_SIZE];
     while remaining > 0 {
         let wanted = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
-        stream.read_exact(&mut buffer[..wanted]).await?;
+        time::timeout(CHUNK_IO_TIMEOUT, stream.read_exact(&mut buffer[..wanted]))
+            .await
+            .context("接收基准测试数据超时")??;
         remaining -= wanted as u64;
     }
     let elapsed_micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    write_json(
+    write_json_timeout(
         &mut stream,
         &Response {
             ok: true,
@@ -706,15 +785,22 @@ async fn receive_benchmark(mut stream: TcpStream, message: BenchmarkRequest) -> 
             missing_chunks: Vec::new(),
             elapsed_micros,
         },
+        CONTROL_IO_TIMEOUT,
     )
     .await
 }
 
 async fn connect(target: SocketAddr) -> Result<TcpStream> {
-    time::timeout(Duration::from_secs(5), TcpStream::connect(target))
+    connect_with_timeout(target, Duration::from_secs(5)).await
+}
+
+async fn connect_with_timeout(target: SocketAddr, timeout: Duration) -> Result<TcpStream> {
+    let stream = time::timeout(timeout, TcpStream::connect(target))
         .await
         .with_context(|| format!("连接 {target} 超时"))?
-        .with_context(|| format!("连接 {target} 失败"))
+        .with_context(|| format!("连接 {target} 失败"))?;
+    configure_tcp_stream(&stream);
+    Ok(stream)
 }
 
 pub async fn send_paths(
@@ -738,8 +824,7 @@ pub async fn send_clipboard_text(
         bail!("文本剪贴板超过 1 MiB 限制");
     }
     let mut stream = connect(target).await?;
-    stream.set_nodelay(true)?;
-    write_json(
+    write_json_timeout(
         &mut stream,
         &Request::ClipboardText(ClipboardText {
             version: PROTOCOL_VERSION,
@@ -747,6 +832,7 @@ pub async fn send_clipboard_text(
             event_id,
             text: text.to_owned(),
         }),
+        CONTROL_IO_TIMEOUT,
     )
     .await?;
     let response: Response = time::timeout(Duration::from_secs(10), read_json(&mut stream))
@@ -763,12 +849,8 @@ pub async fn set_peer_connection(
     sender: &Identity,
     connected: bool,
 ) -> Result<()> {
-    let mut stream = time::timeout(Duration::from_secs(2), TcpStream::connect(target))
-        .await
-        .context("连接设备超时")?
-        .with_context(|| format!("连接 {target} 失败"))?;
-    stream.set_nodelay(true)?;
-    write_json(
+    let mut stream = connect_with_timeout(target, Duration::from_secs(2)).await?;
+    write_json_timeout(
         &mut stream,
         &Request::Connection(ConnectionUpdate {
             version: PROTOCOL_VERSION,
@@ -777,6 +859,7 @@ pub async fn set_peer_connection(
             connected,
             transfer_port: Some(sender.transfer_port),
         }),
+        CONTROL_IO_TIMEOUT,
     )
     .await?;
     let timeout = if connected {
@@ -810,8 +893,12 @@ pub async fn send_paths_with_intent(
         files: sources.iter().map(|source| source.entry.clone()).collect(),
     };
     let mut stream = connect(target).await?;
-    stream.set_nodelay(true)?;
-    write_json(&mut stream, &Request::FileTransfer(manifest)).await?;
+    write_json_timeout(
+        &mut stream,
+        &Request::FileTransfer(manifest),
+        CONTROL_IO_TIMEOUT,
+    )
+    .await?;
 
     let response: Response = time::timeout(
         CONFIRMATION_TIMEOUT + Duration::from_secs(30),
@@ -833,15 +920,15 @@ pub async fn send_paths_with_intent(
     )
     .await?;
 
-    let mut stream = connect(target).await?;
-    stream.set_nodelay(true)?;
-    write_json(
+    let mut stream = connect_with_retry(target, 2, CHUNK_RETRY_BASE).await?;
+    write_json_timeout(
         &mut stream,
         &Request::CompleteTransfer(CompleteTransfer {
             version: PROTOCOL_VERSION,
             sender: sender_identity(sender),
             transfer_id,
         }),
+        CONTROL_IO_TIMEOUT,
     )
     .await?;
     let response: Response = time::timeout(Duration::from_secs(120), read_json(&mut stream))
@@ -887,6 +974,30 @@ async fn send_missing_chunks(
     Ok(())
 }
 
+async fn connect_with_retry(
+    target: SocketAddr,
+    max_attempts: u32,
+    base_delay: Duration,
+) -> Result<TcpStream> {
+    let mut attempt = 0;
+    loop {
+        match connect(target).await {
+            Ok(stream) => return Ok(stream),
+            Err(_) if attempt + 1 < max_attempts => {
+                let delay = backoff_delay(attempt, base_delay, CHUNK_RETRY_MAX);
+                attempt += 1;
+                time::sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+enum ChunkAttemptError {
+    Transient(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
 async fn send_file_chunk(
     target: SocketAddr,
     sources: &[SourceEntry],
@@ -894,12 +1005,63 @@ async fn send_file_chunk(
     transfer_id: Uuid,
     chunk: ChunkRange,
 ) -> Result<()> {
+    send_file_chunk_with_retry(
+        target,
+        sources,
+        sender,
+        transfer_id,
+        chunk,
+        CHUNK_MAX_ATTEMPTS,
+        CHUNK_RETRY_BASE,
+    )
+    .await
+}
+
+async fn send_file_chunk_with_retry(
+    target: SocketAddr,
+    sources: &[SourceEntry],
+    sender: &Identity,
+    transfer_id: Uuid,
+    chunk: ChunkRange,
+    max_attempts: u32,
+    base_delay: Duration,
+) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        match send_file_chunk_once(target, sources, sender, transfer_id, &chunk).await {
+            Ok(()) => return Ok(()),
+            Err(ChunkAttemptError::Permanent(error)) => return Err(error),
+            Err(ChunkAttemptError::Transient(error)) if attempt + 1 < max_attempts => {
+                let delay = backoff_delay(attempt, base_delay, CHUNK_RETRY_MAX);
+                eprintln!(
+                    "分块传输暂时中断，{}ms 后重试（第 {}/{} 次）: {error:#}",
+                    delay.as_millis(),
+                    attempt + 2,
+                    max_attempts
+                );
+                attempt += 1;
+                time::sleep(delay).await;
+            }
+            Err(ChunkAttemptError::Transient(error)) => return Err(error),
+        }
+    }
+}
+
+async fn send_file_chunk_once(
+    target: SocketAddr,
+    sources: &[SourceEntry],
+    sender: &Identity,
+    transfer_id: Uuid,
+    chunk: &ChunkRange,
+) -> std::result::Result<(), ChunkAttemptError> {
     let source = sources
         .get(chunk.file_index as usize)
-        .context("接收端请求了无效文件索引")?;
-    let mut stream = connect(target).await?;
-    stream.set_nodelay(true)?;
-    write_json(
+        .context("接收端请求了无效文件索引")
+        .map_err(ChunkAttemptError::Permanent)?;
+    let mut stream = connect(target)
+        .await
+        .map_err(ChunkAttemptError::Transient)?;
+    write_json_timeout(
         &mut stream,
         &Request::FileChunk(FileChunk {
             version: PROTOCOL_VERSION,
@@ -909,32 +1071,59 @@ async fn send_file_chunk(
             offset: chunk.offset,
             length: chunk.length,
         }),
+        CONTROL_IO_TIMEOUT,
     )
-    .await?;
-    let mut input = fs::File::open(&source.source_path).await?;
-    input.seek(std::io::SeekFrom::Start(chunk.offset)).await?;
+    .await
+    .map_err(ChunkAttemptError::Transient)?;
+    let mut input = fs::File::open(&source.source_path)
+        .await
+        .map_err(|error| ChunkAttemptError::Permanent(error.into()))?;
+    input
+        .seek(std::io::SeekFrom::Start(chunk.offset))
+        .await
+        .map_err(|error| ChunkAttemptError::Permanent(error.into()))?;
     let mut remaining = u64::from(chunk.length);
     let mut buffer = vec![0_u8; BUFFER_SIZE];
     let mut hasher = blake3::Hasher::new();
     while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
-        let read = input.read(&mut buffer[..wanted]).await?;
-        if read == 0 {
-            bail!("文件在传输期间被截短: {}", source.source_path.display());
-        }
-        time::timeout(Duration::from_secs(60), stream.write_all(&buffer[..read]))
+        let wanted = usize::try_from(remaining.min(BUFFER_SIZE as u64))
+            .map_err(|error| ChunkAttemptError::Permanent(error.into()))?;
+        let read = input
+            .read(&mut buffer[..wanted])
             .await
-            .context("发送分块超时")??;
+            .map_err(|error| ChunkAttemptError::Permanent(error.into()))?;
+        if read == 0 {
+            return Err(ChunkAttemptError::Permanent(anyhow::anyhow!(
+                "文件在传输期间被截短: {}",
+                source.source_path.display()
+            )));
+        }
+        time::timeout(CHUNK_IO_TIMEOUT, stream.write_all(&buffer[..read]))
+            .await
+            .context("发送分块超时")
+            .and_then(|res| res.map_err(anyhow::Error::from))
+            .map_err(ChunkAttemptError::Transient)?;
         hasher.update(&buffer[..read]);
         remaining -= read as u64;
     }
-    stream.write_all(hasher.finalize().as_bytes()).await?;
-    stream.flush().await?;
-    let response: Response = time::timeout(Duration::from_secs(60), read_json(&mut stream))
+    time::timeout(CHUNK_IO_TIMEOUT, async {
+        stream.write_all(hasher.finalize().as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .context("发送分块校验值超时")
+    .and_then(|res| res.map_err(anyhow::Error::from))
+    .map_err(ChunkAttemptError::Transient)?;
+    let response: Response = time::timeout(CHUNK_IO_TIMEOUT, read_json(&mut stream))
         .await
-        .context("等待分块确认超时")??;
+        .context("等待分块确认超时")
+        .and_then(|res| res)
+        .map_err(ChunkAttemptError::Transient)?;
     if !response.ok {
-        bail!("接收端拒绝分块: {}", response.message);
+        return Err(ChunkAttemptError::Permanent(anyhow::anyhow!(
+            "接收端拒绝分块: {}",
+            response.message
+        )));
     }
     Ok(())
 }
@@ -973,17 +1162,19 @@ pub async fn run_benchmark(
 
 async fn run_benchmark_stream(target: SocketAddr, bytes: u64, sender: &Identity) -> Result<()> {
     let mut stream = connect(target).await?;
-    stream.set_nodelay(true)?;
-    write_json(
+    write_json_timeout(
         &mut stream,
         &Request::Benchmark(BenchmarkRequest {
             version: PROTOCOL_VERSION,
             sender: sender_identity(sender),
             bytes,
         }),
+        CONTROL_IO_TIMEOUT,
     )
     .await?;
-    let ready: Response = read_json(&mut stream).await?;
+    let ready: Response = time::timeout(CONTROL_IO_TIMEOUT, read_json(&mut stream))
+        .await
+        .context("等待基准测试就绪超时")??;
     if !ready.ok {
         bail!("接收端拒绝基准测试: {}", ready.message);
     }
@@ -991,11 +1182,17 @@ async fn run_benchmark_stream(target: SocketAddr, bytes: u64, sender: &Identity)
     let mut remaining = bytes;
     while remaining > 0 {
         let length = usize::try_from(remaining.min(BUFFER_SIZE as u64))?;
-        stream.write_all(&buffer[..length]).await?;
+        time::timeout(CHUNK_IO_TIMEOUT, stream.write_all(&buffer[..length]))
+            .await
+            .context("发送基准测试数据超时")??;
         remaining -= length as u64;
     }
-    stream.flush().await?;
-    let complete: Response = read_json(&mut stream).await?;
+    time::timeout(CHUNK_IO_TIMEOUT, stream.flush())
+        .await
+        .context("刷新基准测试流超时")??;
+    let complete: Response = time::timeout(CHUNK_IO_TIMEOUT, read_json(&mut stream))
+        .await
+        .context("等待基准测试结果超时")??;
     if !complete.ok || complete.bytes != bytes {
         bail!("接收端基准结果无效");
     }
@@ -1291,6 +1488,16 @@ async fn write_json<T: serde::Serialize>(stream: &mut TcpStream, value: &T) -> R
     Ok(())
 }
 
+async fn write_json_timeout<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    value: &T,
+    timeout: Duration,
+) -> Result<()> {
+    time::timeout(timeout, write_json(stream, value))
+        .await
+        .context("发送协议消息超时")?
+}
+
 async fn read_json<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> Result<T> {
     let length = stream.read_u32().await? as usize;
     if length > MAX_MANIFEST_BYTES {
@@ -1308,7 +1515,7 @@ async fn send_response(
     files: u64,
     bytes: u64,
 ) -> Result<()> {
-    write_json(
+    write_json_timeout(
         stream,
         &Response {
             ok,
@@ -1318,6 +1525,7 @@ async fn send_response(
             missing_chunks: Vec::new(),
             elapsed_micros: 0,
         },
+        CONTROL_IO_TIMEOUT,
     )
     .await
 }
@@ -1485,5 +1693,236 @@ mod tests {
             clipboard_root_paths(root, &paths),
             vec![root.join("folder"), root.join("single.bin")]
         );
+    }
+
+    #[test]
+    fn backoff_delay_doubles_and_caps_without_overflow() {
+        let base = Duration::from_millis(100);
+        let max = Duration::from_millis(500);
+        assert_eq!(backoff_delay(0, base, max), Duration::from_millis(100));
+        assert_eq!(backoff_delay(1, base, max), Duration::from_millis(200));
+        assert_eq!(backoff_delay(2, base, max), Duration::from_millis(400));
+        assert_eq!(backoff_delay(3, base, max), Duration::from_millis(500));
+        assert_eq!(backoff_delay(100, base, max), Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn receive_file_chunk_times_out_on_stalled_half_open_sender() {
+        let root = std::env::temp_dir().join(format!("clip-it-stall-test-{}", Uuid::new_v4()));
+        let sender_id = Uuid::new_v4();
+        let transfer_id = Uuid::new_v4();
+        let manifest = Manifest {
+            version: PROTOCOL_VERSION,
+            sender: SenderIdentity {
+                id: sender_id,
+                name: "sender".into(),
+            },
+            intent: TransferIntent::Manual,
+            transfer_id,
+            chunk_size: 1024 * 1024,
+            files: vec![FileEntry {
+                relative_path: "stalled.bin".into(),
+                size: 1024,
+                modified_millis: 1,
+                kind: EntryKind::File,
+            }],
+        };
+        let session = prepare_receive_session(&root, manifest, vec![PathBuf::from("stalled.bin")])
+            .await
+            .unwrap();
+        let registry = TransferRegistry::default();
+        registry.sessions.lock().await.insert(transfer_id, session);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Hold the client stream open without sending chunk payload bytes.
+        let _stalled_client = TcpStream::connect(addr).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+
+        let chunk = FileChunk {
+            version: PROTOCOL_VERSION,
+            sender: SenderIdentity {
+                id: sender_id,
+                name: "sender".into(),
+            },
+            transfer_id,
+            file_index: 0,
+            offset: 0,
+            length: 1024,
+        };
+        let started = Instant::now();
+        let result = receive_file_chunk_with_timeout(
+            server_stream,
+            &registry,
+            chunk,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(result.is_err(), "stalled half-open sender must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must trigger promptly"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn send_file_chunk_retries_transient_disconnect_and_succeeds() {
+        let root = std::env::temp_dir().join(format!("clip-it-retry-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("payload.bin");
+        let payload = b"resilient chunk transfer payload";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let sender = Identity {
+            id: Uuid::new_v4(),
+            name: "sender".into(),
+            emoji: "💻".into(),
+            transfer_port: crate::protocol::TRANSFER_PORT,
+        };
+        let transfer_id = Uuid::new_v4();
+        let sources = build_sources(&[file_path]).unwrap();
+        let chunk = ChunkRange {
+            file_index: 0,
+            offset: 0,
+            length: payload.len() as u32,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            // Attempt 1: accept and drop immediately to simulate a transient network reset.
+            let (first, _) = listener.accept().await.unwrap();
+            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(first);
+
+            // Attempt 2: accept, read chunk + hash, verify, and acknowledge.
+            let (mut second, _) = listener.accept().await.unwrap();
+            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Request::FileChunk(header) = read_json(&mut second).await.unwrap() else {
+                panic!("expected file chunk");
+            };
+            let mut data = vec![0_u8; header.length as usize];
+            second.read_exact(&mut data).await.unwrap();
+            let mut hash = [0_u8; 32];
+            second.read_exact(&mut hash).await.unwrap();
+            assert_eq!(blake3::hash(&data).as_bytes(), &hash);
+            send_response(&mut second, true, "chunk stored", 0, data.len() as u64)
+                .await
+                .unwrap();
+        });
+
+        send_file_chunk_with_retry(
+            addr,
+            &sources,
+            &sender,
+            transfer_id,
+            chunk,
+            3,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn send_file_chunk_does_not_retry_explicit_receiver_rejection() {
+        let root = std::env::temp_dir().join(format!("clip-it-reject-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("payload.bin");
+        let payload = b"rejected payload";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let sender = Identity {
+            id: Uuid::new_v4(),
+            name: "sender".into(),
+            emoji: "💻".into(),
+            transfer_port: crate::protocol::TRANSFER_PORT,
+        };
+        let sources = build_sources(&[file_path]).unwrap();
+        let chunk = ChunkRange {
+            file_index: 0,
+            offset: 0,
+            length: payload.len() as u32,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Request::FileChunk(header) = read_json(&mut stream).await.unwrap() else {
+                panic!("expected file chunk");
+            };
+            let mut data = vec![0_u8; header.length as usize + 32];
+            stream.read_exact(&mut data).await.unwrap();
+            send_response(&mut stream, false, "分块完整性校验失败", 0, 0)
+                .await
+                .unwrap();
+        });
+
+        let result = send_file_chunk_with_retry(
+            addr,
+            &sources,
+            &sender,
+            Uuid::new_v4(),
+            chunk,
+            3,
+            Duration::from_millis(20),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn stale_receive_sessions_are_pruned() {
+        let root = std::env::temp_dir().join(format!("clip-it-prune-test-{}", Uuid::new_v4()));
+        let stale_id = Uuid::new_v4();
+        let fresh_id = Uuid::new_v4();
+        let registry = TransferRegistry::default();
+        for (id, age) in [
+            (stale_id, Duration::from_secs(120)),
+            (fresh_id, Duration::from_secs(0)),
+        ] {
+            let manifest = Manifest {
+                version: PROTOCOL_VERSION,
+                sender: SenderIdentity {
+                    id: Uuid::new_v4(),
+                    name: "sender".into(),
+                },
+                intent: TransferIntent::Manual,
+                transfer_id: id,
+                chunk_size: 1024 * 1024,
+                files: vec![FileEntry {
+                    relative_path: "a.txt".into(),
+                    size: 1,
+                    modified_millis: 1,
+                    kind: EntryKind::File,
+                }],
+            };
+            let session = prepare_receive_session(&root, manifest, vec![PathBuf::from("a.txt")])
+                .await
+                .unwrap();
+            if !age.is_zero() {
+                session.lock().await.last_activity = Instant::now() - age;
+            }
+            registry.sessions.lock().await.insert(id, session);
+        }
+
+        prune_stale_sessions(&registry, Duration::from_secs(60)).await;
+        let sessions = registry.sessions.lock().await;
+        assert!(!sessions.contains_key(&stale_id));
+        assert!(sessions.contains_key(&fresh_id));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

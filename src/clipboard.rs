@@ -27,7 +27,7 @@ mod desktop {
         config::AppConfig,
         discovery::Discovery,
         protocol::TransferIntent,
-        transfer::{send_clipboard_text, send_paths_with_intent},
+        transfer::{backoff_delay, send_clipboard_text, send_paths_with_intent},
     };
 
     use super::ClipboardBridge;
@@ -35,6 +35,50 @@ mod desktop {
     const DUPLICATE_WINDOW: Duration = Duration::from_millis(800);
     const REMOTE_SUPPRESSION_WINDOW: Duration = Duration::from_secs(5);
     const MAX_RECENT_FINGERPRINTS: usize = 128;
+    const SYNC_RETRY_BASE: Duration = Duration::from_secs(1);
+    const SYNC_RETRY_MAX: Duration = Duration::from_secs(16);
+    const SYNC_RETRY_TTL: Duration = Duration::from_secs(30);
+    const SYNC_MAX_ATTEMPTS: u32 = 5;
+
+    struct PendingSync {
+        event: LocalClipboardEvent,
+        delivered: HashSet<Uuid>,
+        attempt: u32,
+        created_at: Instant,
+        next_retry_at: Instant,
+    }
+
+    impl PendingSync {
+        fn new(event: LocalClipboardEvent, now: Instant) -> Self {
+            Self {
+                event,
+                delivered: HashSet::new(),
+                attempt: 0,
+                created_at: now,
+                next_retry_at: now,
+            }
+        }
+
+        fn schedule_next(&mut self, paired_ids: &HashSet<Uuid>, now: Instant) -> bool {
+            if paired_ids.is_empty() || paired_ids.iter().all(|id| self.delivered.contains(id)) {
+                return false;
+            }
+            if self.attempt + 1 >= SYNC_MAX_ATTEMPTS
+                || now.saturating_duration_since(self.created_at) >= SYNC_RETRY_TTL
+            {
+                return false;
+            }
+            let delay = backoff_delay(self.attempt, SYNC_RETRY_BASE, SYNC_RETRY_MAX);
+            self.attempt = self.attempt.saturating_add(1);
+            self.next_retry_at = now + delay;
+            true
+        }
+    }
+
+    fn is_permanent_rejection(error: &anyhow::Error) -> bool {
+        let message = format!("{error:#}");
+        message.contains("接收端拒绝")
+    }
 
     #[derive(Default)]
     pub(super) struct ClipboardState {
@@ -129,15 +173,53 @@ mod desktop {
             .context("启动剪贴板监听线程失败")?;
 
         tokio::spawn(async move {
-            while let Some(mut event) = receiver.recv().await {
-                // Keep only the newest clipboard event while a previous network
-                // discovery/transfer is in progress.
-                while let Ok(newer) = receiver.try_recv() {
-                    event = newer;
+            let mut pending: Option<PendingSync> = None;
+            loop {
+                if let Some(current) = pending.as_mut() {
+                    let retry_at = tokio::time::Instant::from_std(current.next_retry_at);
+                    tokio::select! {
+                        incoming = receiver.recv() => {
+                            let Some(mut event) = incoming else {
+                                break;
+                            };
+                            while let Ok(newer) = receiver.try_recv() {
+                                event = newer;
+                            }
+                            pending = Some(PendingSync::new(event, Instant::now()));
+                        }
+                        _ = tokio::time::sleep_until(retry_at) => {}
+                    }
+                } else {
+                    let Some(mut event) = receiver.recv().await else {
+                        break;
+                    };
+                    while let Ok(newer) = receiver.try_recv() {
+                        event = newer;
+                    }
+                    pending = Some(PendingSync::new(event, Instant::now()));
                 }
-                // Re-check consent before each queued copy, including after a
+
+                // Re-check consent before each queued copy or retry, including after a
                 // long transfer.
                 if config.reload_settings().is_err() || !config.settings.clipboard_sync {
+                    pending = None;
+                    continue;
+                }
+                let Some(current) = pending.as_mut() else {
+                    continue;
+                };
+                let paired_ids = match config.paired_devices.list() {
+                    Ok(devices) => devices.into_iter().map(|d| d.id).collect::<HashSet<_>>(),
+                    Err(error) => {
+                        eprintln!("读取配对设备失败: {error:#}");
+                        if !current.schedule_next(&HashSet::new(), Instant::now()) {
+                            pending = None;
+                        }
+                        continue;
+                    }
+                };
+                if paired_ids.is_empty() {
+                    pending = None;
                     continue;
                 }
                 let discovery = Discovery::new(&config);
@@ -145,23 +227,24 @@ mod desktop {
                     Ok(peers) => peers,
                     Err(error) => {
                         eprintln!("自动同步剪贴板时发现设备失败: {error:#}");
-                        continue;
-                    }
-                };
-                let paired_ids = match config.paired_devices.list() {
-                    Ok(devices) => devices.into_iter().map(|d| d.id).collect::<HashSet<_>>(),
-                    Err(error) => {
-                        eprintln!("读取配对设备失败: {error:#}");
+                        if !current.schedule_next(&paired_ids, Instant::now()) {
+                            pending = None;
+                        }
                         continue;
                     }
                 };
                 let mut sends = tokio::task::JoinSet::new();
                 for peer in peers {
-                    if !paired_ids.contains(&peer.id) || !peer.paired || !peer.clipboard_sync {
+                    if !paired_ids.contains(&peer.id) || current.delivered.contains(&peer.id) {
+                        continue;
+                    }
+                    if !peer.paired || !peer.clipboard_sync {
+                        // Peer is reachable and explicitly not configured for mutual sync.
+                        current.delivered.insert(peer.id);
                         continue;
                     }
                     let identity = config.identity.clone();
-                    let event = event.clone();
+                    let event = current.event.clone();
                     sends.spawn(async move {
                         let result = match event {
                             LocalClipboardEvent::Text { event_id, text } => {
@@ -176,13 +259,28 @@ mod desktop {
                             .await
                             .map(|_| ()),
                         };
-                        if let Err(error) = result {
-                            eprintln!("自动同步剪贴板到 {} 失败: {error:#}", peer.name);
-                        }
+                        (peer.id, peer.name, result)
                     });
                 }
                 // Don't run overlapping sessions for repeated clipboard changes.
-                while sends.join_next().await.is_some() {}
+                while let Some(joined) = sends.join_next().await {
+                    if let Ok((peer_id, peer_name, result)) = joined {
+                        match result {
+                            Ok(()) => {
+                                current.delivered.insert(peer_id);
+                            }
+                            Err(error) => {
+                                if is_permanent_rejection(&error) {
+                                    current.delivered.insert(peer_id);
+                                }
+                                eprintln!("自动同步剪贴板到 {peer_name} 失败: {error:#}");
+                            }
+                        }
+                    }
+                }
+                if !current.schedule_next(&paired_ids, Instant::now()) {
+                    pending = None;
+                }
             }
         });
         Ok(())
@@ -315,6 +413,80 @@ mod desktop {
                 clipboard_path("/tmp/plain.txt".into()),
                 Some(PathBuf::from("/tmp/plain.txt"))
             );
+        }
+
+        #[test]
+        fn pending_sync_retries_with_exponential_backoff_until_all_peers_recover() {
+            let now = Instant::now();
+            let peer_a = Uuid::new_v4();
+            let peer_b = Uuid::new_v4();
+            let paired = HashSet::from([peer_a, peer_b]);
+            let mut pending = PendingSync::new(
+                LocalClipboardEvent::Text {
+                    event_id: Uuid::new_v4(),
+                    text: "sync after reconnect".into(),
+                },
+                now,
+            );
+
+            // Peer A delivered, Peer B temporarily disconnected -> schedule first retry (1s).
+            pending.delivered.insert(peer_a);
+            assert!(pending.schedule_next(&paired, now));
+            assert_eq!(pending.attempt, 1);
+            assert_eq!(
+                pending.next_retry_at.duration_since(now),
+                Duration::from_secs(1)
+            );
+
+            // Peer B still offline -> schedule second retry (2s exponential backoff).
+            let t1 = now + Duration::from_secs(1);
+            assert!(pending.schedule_next(&paired, t1));
+            assert_eq!(pending.attempt, 2);
+            assert_eq!(
+                pending.next_retry_at.duration_since(t1),
+                Duration::from_secs(2)
+            );
+
+            // Peer B reconnects and receives the pending event -> done.
+            pending.delivered.insert(peer_b);
+            assert!(!pending.schedule_next(&paired, t1 + Duration::from_secs(2)));
+        }
+
+        #[test]
+        fn pending_sync_stops_after_max_attempts_or_ttl() {
+            let start = Instant::now();
+            let paired = HashSet::from([Uuid::new_v4()]);
+            let mut pending = PendingSync::new(
+                LocalClipboardEvent::Text {
+                    event_id: Uuid::new_v4(),
+                    text: "bounded retry".into(),
+                },
+                start,
+            );
+            for expected_attempt in 1..SYNC_MAX_ATTEMPTS {
+                assert!(pending.schedule_next(&paired, start));
+                assert_eq!(pending.attempt, expected_attempt);
+            }
+            assert!(!pending.schedule_next(&paired, start));
+
+            let mut expired = PendingSync::new(
+                LocalClipboardEvent::Text {
+                    event_id: Uuid::new_v4(),
+                    text: "expired".into(),
+                },
+                start,
+            );
+            assert!(!expired.schedule_next(&paired, start + SYNC_RETRY_TTL));
+        }
+
+        #[test]
+        fn permanent_rejection_is_distinguished_from_transient_network_errors() {
+            assert!(is_permanent_rejection(&anyhow::anyhow!(
+                "接收端拒绝文字剪贴板同步: 未开启文字同步或设备尚未配对"
+            )));
+            assert!(!is_permanent_rejection(&anyhow::anyhow!(
+                "连接 192.168.1.20:42490 超时"
+            )));
         }
     }
 }
