@@ -2,6 +2,7 @@ mod clipboard;
 mod config;
 mod confirmation;
 mod discovery;
+mod feedback;
 mod integration;
 mod panel;
 mod phone;
@@ -295,8 +296,9 @@ async fn serve(mut config: AppConfig, mut policy: ReceivePolicy) -> Result<()> {
         config.listen_addr()
     );
     let clipboard = clipboard::ClipboardBridge::new();
+    let feedback = feedback::FeedbackReporter::from_env();
     if config.settings.clipboard_sync
-        && let Err(error) = clipboard::start(config.clone(), clipboard.clone())
+        && let Err(error) = clipboard::start(config.clone(), clipboard.clone(), feedback.clone())
     {
         eprintln!("自动剪贴板同步不可用，仍可手动发送文件: {error:#}");
     }
@@ -308,7 +310,14 @@ async fn serve(mut config: AppConfig, mut policy: ReceivePolicy) -> Result<()> {
         let updated = tokio::select! {
             _ = discovery.maintain_pairs() => unreachable!(),
             _ = discovery.run_announcer(), if !config::loopback_only() => unreachable!(),
-            result = receive_loop(&listener, &registry, config.clone(), policy, clipboard.clone()) => return result,
+            result = receive_loop(
+                &listener,
+                &registry,
+                config.clone(),
+                policy,
+                clipboard.clone(),
+                feedback.clone(),
+            ) => return result,
             updated = changed_config(&config), if managed => updated,
         };
         if config.settings.needs_restart(&updated.settings) {

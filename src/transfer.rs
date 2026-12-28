@@ -26,6 +26,7 @@ use crate::{
         TrustedDevices,
     },
     confirmation::{self, Decision, IncomingSummary},
+    feedback::{FeedbackReporter, SyncDirection, SyncItemKind},
     protocol::{
         BenchmarkRequest, ChunkRange, ClipboardText, CompleteTransfer, ConnectionUpdate, EntryKind,
         FileChunk, FileEntry, MAX_CLIPBOARD_TEXT_BYTES, MAX_MANIFEST_BYTES, Manifest,
@@ -91,6 +92,7 @@ pub async fn receive_loop(
     config: AppConfig,
     policy: ReceivePolicy,
     clipboard: ClipboardBridge,
+    feedback: FeedbackReporter,
 ) -> Result<()> {
     let download_dir = Arc::new(config.download_dir);
     let devices = DeviceStores {
@@ -113,6 +115,7 @@ pub async fn receive_loop(
         let devices = devices.clone();
         let clipboard = clipboard.clone();
         let registry = registry.clone();
+        let feedback = feedback.clone();
         tokio::spawn(async move {
             if let Err(error) = receive_one(
                 stream,
@@ -122,6 +125,7 @@ pub async fn receive_loop(
                 &devices,
                 &clipboard,
                 &registry,
+                &feedback,
             )
             .await
             {
@@ -131,6 +135,7 @@ pub async fn receive_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_one(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -139,6 +144,7 @@ async fn receive_one(
     devices: &DeviceStores,
     clipboard: &ClipboardBridge,
     registry: &TransferRegistry,
+    feedback: &FeedbackReporter,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
     let request: Request = time::timeout(Duration::from_secs(10), read_json(&mut stream))
@@ -153,18 +159,19 @@ async fn receive_one(
                 policy,
                 devices,
                 registry,
+                feedback,
                 manifest,
             )
             .await
         }
         Request::ClipboardText(message) => {
-            receive_clipboard_text(stream, peer, devices, clipboard, message).await
+            receive_clipboard_text(stream, peer, devices, clipboard, feedback, message).await
         }
         Request::Ping(message) => receive_ping(stream, devices, message).await,
         Request::Connection(message) => receive_connection(stream, &devices.paired, message).await,
-        Request::FileChunk(chunk) => receive_file_chunk(stream, registry, chunk).await,
+        Request::FileChunk(chunk) => receive_file_chunk(stream, registry, feedback, chunk).await,
         Request::CompleteTransfer(message) => {
-            complete_transfer(stream, registry, clipboard, message).await
+            complete_transfer(stream, registry, clipboard, feedback, message).await
         }
         Request::Benchmark(message) => receive_benchmark(stream, message).await,
     }
@@ -284,6 +291,7 @@ async fn receive_clipboard_text(
     peer: SocketAddr,
     devices: &DeviceStores,
     clipboard: &ClipboardBridge,
+    feedback: &FeedbackReporter,
     message: ClipboardText,
 ) -> Result<()> {
     if message.version != PROTOCOL_VERSION {
@@ -314,8 +322,14 @@ async fn receive_clipboard_text(
     let text = message.text.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || clipboard.apply_text(&text))
         .await
-        .context("剪贴板写入任务异常退出")?
+        .context("剪贴板写入任务异常退出")
+        .and_then(|result| result)
     {
+        feedback.failed(
+            SyncDirection::Incoming,
+            SyncItemKind::Text,
+            format!("写入来自 {} 的文本失败", message.sender.name),
+        );
         send_response(
             &mut stream,
             false,
@@ -326,6 +340,11 @@ async fn receive_clipboard_text(
         .await?;
         return Err(error);
     }
+    feedback.succeeded(
+        SyncDirection::Incoming,
+        SyncItemKind::Text,
+        format!("已接收来自 {} 的文本，可直接粘贴", message.sender.name),
+    );
     send_response(
         &mut stream,
         true,
@@ -343,6 +362,7 @@ async fn receive_clipboard_text(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_files(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -350,6 +370,7 @@ async fn receive_files(
     policy: ReceivePolicy,
     devices: &DeviceStores,
     registry: &TransferRegistry,
+    feedback: &FeedbackReporter,
     manifest: Manifest,
 ) -> Result<()> {
     if manifest.version != PROTOCOL_VERSION {
@@ -413,12 +434,30 @@ async fn receive_files(
             .filter(|chunk| !session.completed.contains(chunk))
             .collect::<Vec<_>>()
     };
-    let transfer_id = session.lock().await.manifest.transfer_id;
+    let (transfer_id, sender_name, file_count) = {
+        let session = session.lock().await;
+        let files = session
+            .manifest
+            .files
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .count();
+        (
+            session.manifest.transfer_id,
+            session.manifest.sender.name.clone(),
+            files,
+        )
+    };
     registry
         .sessions
         .lock()
         .await
         .insert(transfer_id, Arc::clone(&session));
+    feedback.started(
+        SyncDirection::Incoming,
+        SyncItemKind::Files,
+        format!("正在接收来自 {sender_name} 的 {file_count} 个文件…"),
+    );
     write_json(
         &mut stream,
         &Response {
@@ -585,6 +624,7 @@ async fn append_resume_chunk(
 async fn receive_file_chunk(
     mut stream: TcpStream,
     registry: &TransferRegistry,
+    feedback: &FeedbackReporter,
     chunk: FileChunk,
 ) -> Result<()> {
     if chunk.version != PROTOCOL_VERSION {
@@ -636,6 +676,11 @@ async fn receive_file_chunk(
     let mut expected_hash = [0_u8; 32];
     stream.read_exact(&mut expected_hash).await?;
     if computed_hash != expected_hash {
+        feedback.failed(
+            SyncDirection::Incoming,
+            SyncItemKind::Files,
+            format!("来自 {} 的文件校验失败", chunk.sender.name),
+        );
         send_response(&mut stream, false, "分块完整性校验失败", 0, 0).await?;
         bail!("分块完整性校验失败");
     }
@@ -646,6 +691,7 @@ async fn receive_file_chunk(
     if inserted {
         append_resume_chunk(resume_log_path, resume_io, range).await?;
     }
+    feedback.progress(SyncDirection::Incoming, SyncItemKind::Files, "");
     send_response(
         &mut stream,
         true,
@@ -720,6 +766,7 @@ async fn complete_transfer(
     mut stream: TcpStream,
     registry: &TransferRegistry,
     clipboard: &ClipboardBridge,
+    feedback: &FeedbackReporter,
     message: CompleteTransfer,
 ) -> Result<()> {
     if message.version != PROTOCOL_VERSION {
@@ -734,7 +781,7 @@ async fn complete_transfer(
         .get(&message.transfer_id)
         .cloned()
         .context("传输会话不存在")?;
-    let (files, bytes, transfer_root, clipboard_paths) = {
+    let (files, bytes, transfer_root, clipboard_paths, sender_name) = {
         let session = session.lock().await;
         if session.manifest.sender.id != message.sender.id {
             bail!("发送端与传输会话不匹配");
@@ -763,16 +810,49 @@ async fn complete_transfer(
         } else {
             Vec::new()
         };
-        (files, bytes, session.transfer_root.clone(), clipboard_paths)
+        (
+            files,
+            bytes,
+            session.transfer_root.clone(),
+            clipboard_paths,
+            session.manifest.sender.name.clone(),
+        )
     };
     registry.sessions.lock().await.remove(&message.transfer_id);
     if !clipboard_paths.is_empty() {
         let clipboard = clipboard.clone();
         match tokio::task::spawn_blocking(move || clipboard.apply_files(&clipboard_paths)).await {
-            Ok(Err(error)) => eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}"),
-            Err(error) => eprintln!("文件已接收，但剪贴板写入任务异常退出: {error}"),
-            Ok(Ok(())) => println!("已将接收的文件写入系统剪贴板，可直接粘贴"),
+            Ok(Err(error)) => {
+                eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}");
+                feedback.failed(
+                    SyncDirection::Incoming,
+                    SyncItemKind::Files,
+                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败"),
+                );
+            }
+            Err(error) => {
+                eprintln!("文件已接收，但剪贴板写入任务异常退出: {error}");
+                feedback.failed(
+                    SyncDirection::Incoming,
+                    SyncItemKind::Files,
+                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败"),
+                );
+            }
+            Ok(Ok(())) => {
+                println!("已将接收的文件写入系统剪贴板，可直接粘贴");
+                feedback.succeeded(
+                    SyncDirection::Incoming,
+                    SyncItemKind::Files,
+                    format!("已接收来自 {sender_name} 的 {files} 个文件，可直接粘贴"),
+                );
+            }
         }
+    } else {
+        feedback.succeeded(
+            SyncDirection::Incoming,
+            SyncItemKind::Files,
+            format!("已接收来自 {sender_name} 的 {files} 个文件"),
+        );
     }
     send_response(
         &mut stream,
@@ -1883,6 +1963,7 @@ mod tests {
                 receiver_config,
                 ReceivePolicy::AcceptAll,
                 ClipboardBridge::new(),
+                FeedbackReporter::default(),
             )
             .await;
         });

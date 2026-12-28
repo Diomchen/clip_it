@@ -620,6 +620,7 @@ mod tests {
                 receiver_config,
                 crate::config::ReceivePolicy::TrustedOnly,
                 crate::clipboard::ClipboardBridge::new(),
+                crate::feedback::FeedbackReporter::default(),
             )
             .await;
         });
