@@ -173,6 +173,8 @@ mod desktop {
             .context("启动剪贴板监听线程失败")?;
 
         tokio::spawn(async move {
+            const UDP_FALLBACK_COOLDOWN: Duration = Duration::from_secs(15);
+            let mut last_udp_fallback: Option<Instant> = None;
             let mut pending: Option<PendingSync> = None;
             loop {
                 if let Some(current) = pending.as_mut() {
@@ -182,6 +184,8 @@ mod desktop {
                             let Some(mut event) = incoming else {
                                 break;
                             };
+                            // Keep only the newest clipboard event while a previous network
+                            // discovery/transfer is in progress.
                             while let Ok(newer) = receiver.try_recv() {
                                 event = newer;
                             }
@@ -193,6 +197,8 @@ mod desktop {
                     let Some(mut event) = receiver.recv().await else {
                         break;
                     };
+                    // Keep only the newest clipboard event while a previous network
+                    // discovery/transfer is in progress.
                     while let Ok(newer) = receiver.try_recv() {
                         event = newer;
                     }
@@ -201,29 +207,57 @@ mod desktop {
 
                 // Re-check consent before each queued copy or retry, including after a
                 // long transfer.
-                if config.reload_settings().is_err() || !config.settings.clipboard_sync {
+                let mut refreshed = config.clone();
+                let reload_result = tokio::task::spawn_blocking(move || -> Result<_> {
+                    refreshed.reload_settings()?;
+                    let paired_ids = if refreshed.settings.clipboard_sync {
+                        refreshed
+                            .paired_devices
+                            .list()?
+                            .into_iter()
+                            .map(|d| d.id)
+                            .collect::<HashSet<_>>()
+                    } else {
+                        HashSet::new()
+                    };
+                    Ok((refreshed, paired_ids))
+                })
+                .await;
+                let (refreshed, paired_ids) = match reload_result {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(error)) => {
+                        eprintln!("读取剪贴板设置或配对设备失败: {error:#}");
+                        if let Some(current) = pending.as_mut()
+                            && !current.schedule_next(&HashSet::new(), Instant::now())
+                        {
+                            pending = None;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("读取剪贴板设置任务异常退出: {error:#}");
+                        if let Some(current) = pending.as_mut()
+                            && !current.schedule_next(&HashSet::new(), Instant::now())
+                        {
+                            pending = None;
+                        }
+                        continue;
+                    }
+                };
+                config = refreshed;
+                if !config.settings.clipboard_sync || paired_ids.is_empty() {
                     pending = None;
                     continue;
                 }
                 let Some(current) = pending.as_mut() else {
                     continue;
                 };
-                let paired_ids = match config.paired_devices.list() {
-                    Ok(devices) => devices.into_iter().map(|d| d.id).collect::<HashSet<_>>(),
-                    Err(error) => {
-                        eprintln!("读取配对设备失败: {error:#}");
-                        if !current.schedule_next(&HashSet::new(), Instant::now()) {
-                            pending = None;
-                        }
-                        continue;
-                    }
+                let fallback_duration = match last_udp_fallback {
+                    Some(at) if at.elapsed() < UDP_FALLBACK_COOLDOWN => Duration::ZERO,
+                    _ => Duration::from_millis(1400),
                 };
-                if paired_ids.is_empty() {
-                    pending = None;
-                    continue;
-                }
                 let discovery = Discovery::new(&config);
-                let peers = match discovery.peers(Duration::from_millis(1400)).await {
+                let peers = match discovery.paired_peers(fallback_duration).await {
                     Ok(peers) => peers,
                     Err(error) => {
                         eprintln!("自动同步剪贴板时发现设备失败: {error:#}");
@@ -233,6 +267,9 @@ mod desktop {
                         continue;
                     }
                 };
+                if !fallback_duration.is_zero() && peers.len() < paired_ids.len() {
+                    last_udp_fallback = Some(Instant::now());
+                }
                 let mut sends = tokio::task::JoinSet::new();
                 for peer in peers {
                     if !paired_ids.contains(&peer.id) || current.delivered.contains(&peer.id) {

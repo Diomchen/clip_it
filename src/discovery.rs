@@ -16,7 +16,7 @@ use crate::{
         Announcement, DISCOVERY_GROUP, DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION, Platform,
         Pong,
     },
-    transfer::{backoff_delay, probe_with_timeout},
+    transfer::{backoff_delay, probe, probe_with_timeout},
 };
 
 const ANNOUNCER_RETRY_BASE: Duration = Duration::from_secs(1);
@@ -151,17 +151,132 @@ impl Discovery {
         self.scan(duration, false).await
     }
 
+    /// Fast discovery for paired devices: probe saved addresses concurrently first,
+    /// and only fall back to UDP multicast/broadcast when a paired device has no
+    /// saved address or did not respond at its last known address.
+    pub async fn paired_peers(&self, fallback_duration: Duration) -> Result<Vec<Peer>> {
+        let store = self.paired_devices.clone();
+        let paired = tokio::task::spawn_blocking(move || store.list())
+            .await
+            .context("读取配对设备列表任务异常退出")??;
+        if paired.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let loopback_only = crate::config::loopback_only();
+        let mut probed_addrs = HashSet::new();
+        let mut checks = tokio::task::JoinSet::new();
+        for device in &paired {
+            if device.id == self.identity.id || device.id.is_nil() {
+                continue;
+            }
+            let Some(addr) = device.addr else {
+                continue;
+            };
+            if addr.port() == 0 || (loopback_only && !addr.ip().is_loopback()) {
+                continue;
+            }
+            probed_addrs.insert((device.id, addr));
+            let peer = Peer {
+                id: device.id,
+                name: device.name.clone(),
+                emoji: device.emoji.clone(),
+                platform: Platform::Other,
+                addr,
+                paired: false,
+                legacy: false,
+                clipboard_sync: false,
+            };
+            let sender = self.identity.clone();
+            checks.spawn(async move {
+                let pong = probe(peer.addr, &sender).await.ok()?;
+                peer.verified(pong, false)
+            });
+        }
+
+        let mut reachable = HashMap::new();
+        while let Some(result) = checks.join_next().await {
+            if let Ok(Some(peer)) = result {
+                reachable.insert(peer.id, peer);
+            }
+        }
+
+        let missing_ids: HashSet<Uuid> = paired
+            .iter()
+            .filter(|device| {
+                device.id != self.identity.id
+                    && !device.id.is_nil()
+                    && !reachable.contains_key(&device.id)
+            })
+            .map(|device| device.id)
+            .collect();
+
+        if !missing_ids.is_empty() && !fallback_duration.is_zero() && !loopback_only {
+            match Self::listen_until(fallback_duration, Some(&missing_ids)).await {
+                Ok(candidates) => {
+                    let mut fallback_checks = tokio::task::JoinSet::new();
+                    for peer in candidates {
+                        if !missing_ids.contains(&peer.id)
+                            || peer.addr.port() == 0
+                            || probed_addrs.contains(&(peer.id, peer.addr))
+                        {
+                            continue;
+                        }
+                        let sender = self.identity.clone();
+                        fallback_checks.spawn(async move {
+                            let pong = probe(peer.addr, &sender).await.ok()?;
+                            peer.verified(pong, true)
+                        });
+                    }
+                    while let Some(result) = fallback_checks.join_next().await {
+                        if let Ok(Some(peer)) = result {
+                            reachable.insert(peer.id, peer);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if reachable.is_empty() && probed_addrs.is_empty() {
+                        return Err(error);
+                    }
+                    eprintln!("局域网发现失败，继续使用已验证地址: {error:#}");
+                }
+            }
+        }
+
+        let mut peers: Vec<_> = reachable.into_values().collect();
+        let updates: Vec<(Uuid, SocketAddr)> = peers
+            .iter()
+            .filter(|peer| peer.paired && paired.iter().any(|d| d.id == peer.id))
+            .map(|peer| (peer.id, peer.addr))
+            .collect();
+        if !updates.is_empty() {
+            let store = self.paired_devices.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for (id, addr) in updates {
+                    if let Err(error) = store.remember_address(id, addr) {
+                        eprintln!("保存已验证设备地址失败: {error:#}");
+                    }
+                }
+            })
+            .await;
+        }
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(peers)
+    }
+
     // Refresh addresses even when no panel is open and nothing is being copied.
     // Never extend the lease of a missing or one-sided link.
     pub async fn maintain_pairs(&self) {
         let mut failures = 0_u32;
         loop {
-            let expected_pairs = self
-                .paired_devices
-                .list()
-                .map(|list| list.len())
-                .unwrap_or(0);
-            let delay = match self.scan(Duration::from_millis(1400), true).await {
+            let store = self.paired_devices.clone();
+            let expected_pairs =
+                tokio::task::spawn_blocking(move || store.list().map(|list| list.len()))
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or(0);
+            let delay = match self.paired_peers(Duration::from_millis(1400)).await {
                 Ok(peers) if expected_pairs == 0 || peers.len() >= expected_pairs => {
                     failures = 0;
                     MAINTAIN_NORMAL_INTERVAL
@@ -282,11 +397,19 @@ impl Discovery {
     }
 
     async fn listen(duration: Duration) -> Result<Vec<Peer>> {
+        Self::listen_until(duration, None).await
+    }
+
+    async fn listen_until(
+        duration: Duration,
+        target_ids: Option<&HashSet<Uuid>>,
+    ) -> Result<Vec<Peer>> {
         let group: Ipv4Addr = DISCOVERY_GROUP.parse()?;
         let socket = multicast_listener(group)?;
         let mut buffer = [0_u8; 2048];
         let deadline = Instant::now() + duration;
         let mut peers = HashMap::new();
+        let mut matched_targets = HashSet::new();
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -306,10 +429,11 @@ impl Discovery {
             if peers.len() >= 128 {
                 break;
             }
+            let id = announcement.id;
             peers.insert(
-                (announcement.id, source.ip()),
+                (id, source.ip()),
                 Peer {
-                    id: announcement.id,
+                    id,
                     name: announcement.name,
                     emoji: announcement.emoji,
                     platform: Platform::Other,
@@ -319,6 +443,14 @@ impl Discovery {
                     clipboard_sync: false,
                 },
             );
+            if let Some(targets) = target_ids
+                && targets.contains(&id)
+            {
+                matched_targets.insert(id);
+                if matched_targets.len() == targets.len() {
+                    break;
+                }
+            }
         }
 
         Ok(peers.into_values().collect())
@@ -797,6 +929,108 @@ mod tests {
             );
             time::sleep(Duration::from_millis(20)).await;
         }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn paired_peers_resolves_cached_device_without_udp_wait() {
+        let root = std::env::temp_dir().join(format!("clip-it-discovery-test-{}", Uuid::new_v4()));
+        let sender_dir = root.join("sender");
+        let receiver_dir = root.join("receiver");
+        std::fs::create_dir_all(&sender_dir).unwrap();
+        std::fs::create_dir_all(&receiver_dir).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let sender_identity = Identity {
+            id: Uuid::new_v4(),
+            name: "Sender".into(),
+            emoji: "💻".into(),
+            transfer_port: 42_490,
+        };
+        let receiver_identity = Identity {
+            id: Uuid::new_v4(),
+            name: "Receiver".into(),
+            emoji: "🖥️".into(),
+            transfer_port: addr.port(),
+        };
+
+        let receiver_paired =
+            PairedDevices::load(receiver_dir.join("paired-devices.json")).unwrap();
+        receiver_paired
+            .add(crate::config::PairedDevice::new(
+                sender_identity.id,
+                sender_identity.name.clone(),
+                sender_identity.emoji.clone(),
+            ))
+            .unwrap();
+
+        let receiver_config = AppConfig {
+            config_dir: receiver_dir.clone(),
+            identity: receiver_identity.clone(),
+            download_dir: root.join("incoming"),
+            settings: crate::config::Settings {
+                clipboard_sync: true,
+                ..crate::config::Settings::default()
+            },
+            trusted_devices: crate::config::TrustedDevices::load(
+                receiver_dir.join("trusted-devices.json"),
+            )
+            .unwrap(),
+            paired_devices: receiver_paired,
+        };
+        let registry = crate::transfer::TransferRegistry::default();
+        let server = tokio::spawn(async move {
+            let _ = crate::transfer::receive_loop(
+                &listener,
+                &registry,
+                receiver_config,
+                crate::config::ReceivePolicy::TrustedOnly,
+                crate::clipboard::ClipboardBridge::new(),
+            )
+            .await;
+        });
+
+        let sender_paired = PairedDevices::load(sender_dir.join("paired-devices.json")).unwrap();
+        let mut device = crate::config::PairedDevice::new(
+            receiver_identity.id,
+            receiver_identity.name.clone(),
+            receiver_identity.emoji.clone(),
+        );
+        device.addr = Some(addr);
+        sender_paired.add(device).unwrap();
+
+        let discovery = Discovery {
+            identity: sender_identity,
+            paired_devices: sender_paired.clone(),
+        };
+        let started = Instant::now();
+        let peers = discovery
+            .paired_peers(Duration::from_millis(1400))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, receiver_identity.id);
+        assert!(peers[0].paired);
+        assert!(peers[0].clipboard_sync);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cached paired discovery should skip 1.4s UDP wait, took {elapsed:?}"
+        );
+
+        // Verify mismatched receiver UUID at the same address is still rejected.
+        sender_paired.remove(receiver_identity.id).unwrap();
+        let mut wrong_device =
+            crate::config::PairedDevice::new(Uuid::new_v4(), "Wrong".into(), "❓".into());
+        wrong_device.addr = Some(addr);
+        sender_paired.add(wrong_device).unwrap();
+        let peers = discovery.paired_peers(Duration::ZERO).await.unwrap();
+        assert!(peers.is_empty());
 
         server.abort();
         let _ = std::fs::remove_dir_all(root);

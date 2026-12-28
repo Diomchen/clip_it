@@ -88,7 +88,10 @@ struct PhoneView {
 pub async fn run(paths: Vec<PathBuf>, config: AppConfig) -> Result<()> {
     let peers = Nearby::start(&config);
     let identity = config.identity;
-    let entries = phone::collect_entries(&paths)?;
+    let scan_paths = paths.clone();
+    let entries = tokio::task::spawn_blocking(move || phone::collect_entries(&scan_paths))
+        .await
+        .context("扫描待发送文件任务异常退出")??;
     let payload_files = entries.len();
     let payload_bytes = entries.iter().map(|entry| entry.size).sum();
     let payload_names = entries
