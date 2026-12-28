@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashSet,
+    io::Read as _,
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     sync::{
@@ -20,8 +21,9 @@ use anyhow::{Context, Result, bail};
 use qrcode::{Color, QrCode};
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncWriteExt, BufWriter},
+    io::{AsyncWriteExt, BufWriter},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
 };
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -29,7 +31,8 @@ use walkdir::WalkDir;
 use crate::panel::{BRAND, STYLE, html_escape, query_value, read_request};
 use crate::protocol::{DISCOVERY_GROUP, DISCOVERY_PORT};
 
-const STREAM_BUFFER: usize = 1024 * 1024;
+const STREAM_BUFFER: usize = 512 * 1024;
+const PIPELINE_BUFFERS: usize = 4;
 const MAX_LISTED_ROWS: usize = 800;
 const ZIP32_LIMIT: u64 = u32::MAX as u64;
 const ZIP_LOCAL_HEADER: u64 = 30;
@@ -324,29 +327,83 @@ async fn handle(mut stream: TcpStream, context: &ShareContext) -> Result<()> {
 
 async fn stream_file(stream: &mut TcpStream, entry: &SharedEntry) -> Result<()> {
     let size = fs::metadata(&entry.path).await?.len();
-    let file = fs::File::open(&entry.path)
-        .await
-        .with_context(|| format!("打开 {} 失败", entry.path.display()))?;
     let filename = entry.name.rsplit('/').next().unwrap_or(&entry.name);
     let header = download_header(size, "application/octet-stream", filename);
     let mut writer = BufWriter::with_capacity(STREAM_BUFFER, stream);
     writer.write_all(header.as_bytes()).await?;
-    let mut reader = file.take(size);
-    let mut buffer = vec![0_u8; STREAM_BUFFER];
-    let mut written = 0_u64;
-    loop {
-        let length = reader.read(&mut buffer).await?;
-        if length == 0 {
-            break;
-        }
-        written += length as u64;
-        writer.write_all(&buffer[..length]).await?;
-    }
+    let written = stream_path_pipelined(&mut writer, entry.path.clone(), size, false)
+        .await?
+        .0;
     writer.flush().await?;
     if written != size {
         bail!("文件在分享过程中被修改: {}", entry.name);
     }
     Ok(())
+}
+
+async fn stream_path_pipelined(
+    writer: &mut BufWriter<&mut TcpStream>,
+    path: PathBuf,
+    expected_size: u64,
+    compute_crc: bool,
+) -> Result<(u64, u32)> {
+    if expected_size == 0 {
+        // Verify the file is readable even if empty.
+        tokio::task::spawn_blocking(move || std::fs::File::open(&path))
+            .await
+            .context("打开文件任务异常退出")??;
+        return Ok((0, 0));
+    }
+    let slice_size = (expected_size as usize).clamp(1, STREAM_BUFFER);
+    let pool_size = if expected_size <= slice_size as u64 {
+        1
+    } else {
+        PIPELINE_BUFFERS
+    };
+    let (data_tx, mut data_rx) = mpsc::channel::<(Vec<u8>, usize)>(pool_size);
+    let (return_tx, mut return_rx) = mpsc::channel::<Vec<u8>>(pool_size);
+    for _ in 0..pool_size {
+        let _ = return_tx.try_send(vec![0_u8; slice_size]);
+    }
+
+    let reader_task = tokio::task::spawn_blocking(move || -> Result<(u64, u32)> {
+        let file =
+            std::fs::File::open(&path).with_context(|| format!("打开 {} 失败", path.display()))?;
+        let mut reader = file.take(expected_size);
+        let mut written = 0_u64;
+        let mut crc = 0xFFFF_FFFF_u32;
+        while let Some(mut buffer) = return_rx.blocking_recv() {
+            let length = reader.read(&mut buffer)?;
+            if length == 0 {
+                break;
+            }
+            if compute_crc {
+                crc = crc32_update(crc, &buffer[..length]);
+            }
+            written += length as u64;
+            if data_tx.blocking_send((buffer, length)).is_err() {
+                break;
+            }
+        }
+        Ok((written, crc ^ 0xFFFF_FFFF))
+    });
+
+    let mut write_error: Option<anyhow::Error> = None;
+    while let Some((buffer, valid)) = data_rx.recv().await {
+        if let Err(error) = writer.write_all(&buffer[..valid]).await {
+            write_error = Some(error.into());
+            break;
+        }
+        let _ = return_tx.send(buffer).await;
+    }
+    drop(data_rx);
+    drop(return_tx);
+
+    let read_result = reader_task.await.context("读取分享文件任务异常退出")?;
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    read_result
 }
 
 fn plan_zip(entries: &[SharedEntry]) -> Option<ZipPlan> {
@@ -381,29 +438,14 @@ async fn stream_zip(stream: &mut TcpStream, entries: &[SharedEntry], plan: &ZipP
     writer.write_all(header.as_bytes()).await?;
     let mut central = Vec::new();
     let mut offset = 0_u64;
-    let mut buffer = vec![0_u8; STREAM_BUFFER];
     for entry in entries {
         let name = entry.name.as_bytes();
         writer.write_all(&zip_local_header(name)).await?;
-        let file = fs::File::open(&entry.path)
-            .await
-            .with_context(|| format!("打开 {} 失败", entry.path.display()))?;
-        let mut reader = file.take(entry.size);
-        let mut crc = 0xFFFF_FFFF_u32;
-        let mut written = 0_u64;
-        loop {
-            let length = reader.read(&mut buffer).await?;
-            if length == 0 {
-                break;
-            }
-            crc = crc32_update(crc, &buffer[..length]);
-            written += length as u64;
-            writer.write_all(&buffer[..length]).await?;
-        }
+        let (written, crc) =
+            stream_path_pipelined(&mut writer, entry.path.clone(), entry.size, true).await?;
         if written != entry.size {
             bail!("文件在打包过程中被修改: {}", entry.name);
         }
-        let crc = crc ^ 0xFFFF_FFFF;
         writer.write_all(&zip_descriptor(crc, written)).await?;
         central.extend_from_slice(&zip_central_entry(name, crc, written, offset));
         offset += ZIP_LOCAL_HEADER + name.len() as u64 + written + ZIP_DESCRIPTOR;
