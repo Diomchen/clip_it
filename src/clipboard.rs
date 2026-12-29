@@ -1608,7 +1608,7 @@ mod desktop {
             }
             let hglobal = HGLOBAL(handle.0);
             let size = unsafe { GlobalSize(hglobal) };
-            if size < 12 || size > MAX_RAW_CLIPBOARD_IMAGE_BYTES {
+            if !(12..=MAX_RAW_CLIPBOARD_IMAGE_BYTES).contains(&size) {
                 continue;
             }
             let ptr = unsafe { GlobalLock(hglobal) };
