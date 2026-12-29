@@ -131,7 +131,9 @@ pub fn install_latest(config_dir: &Path, parent_pid: Option<u32>) -> Result<Stri
 }
 
 pub fn install(config_dir: &Path, update: &UpdateInfo, parent_pid: Option<u32>) -> Result<String> {
-    let update_dir = config_dir.join("updates").join(update.version.to_string());
+    let target_version = update.version.to_string();
+    cleanup_old_updates_keeping(config_dir, Some(&target_version));
+    let update_dir = config_dir.join("updates").join(&target_version);
     fs::create_dir_all(&update_dir).context("创建更新暂存目录失败")?;
     let destination = update_dir.join(validate_artifact(&update.artifact)?);
     let agent = sources::agent()?;
@@ -143,7 +145,55 @@ pub fn install(config_dir: &Path, update: &UpdateInfo, parent_pid: Option<u32>) 
             .into_reader())
     })?;
     stage_install(&destination, &update_dir, parent_pid)?;
-    Ok(update.version.to_string())
+    Ok(target_version)
+}
+
+pub fn cleanup_old_updates(config_dir: &Path) {
+    cleanup_old_updates_keeping(config_dir, None);
+}
+
+fn cleanup_old_updates_keeping(config_dir: &Path, keep_version: Option<&str>) {
+    let updates_dir = config_dir.join("updates");
+    let current_exe = std::env::current_exe().ok();
+    cleanup_updates_dir(
+        &updates_dir,
+        env!("CARGO_PKG_VERSION"),
+        keep_version,
+        current_exe.as_deref(),
+    );
+}
+
+fn cleanup_updates_dir(
+    updates_dir: &Path,
+    current_version: &str,
+    keep_version: Option<&str>,
+    current_exe: Option<&Path>,
+) {
+    let Ok(entries) = fs::read_dir(updates_dir) else {
+        return;
+    };
+    let canonical_exe = current_exe.map(|exe| fs::canonicalize(exe).unwrap_or_else(|_| exe.into()));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == current_version || keep_version.is_some_and(|keep| name_str == keep) {
+            continue;
+        }
+        if let Some(exe) = canonical_exe.as_deref() {
+            let canonical_entry = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if exe.starts_with(&canonical_entry) {
+                continue;
+            }
+        }
+        if let Ok(meta) = entry.file_type() {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn verify_manifest_with_key(
@@ -611,5 +661,38 @@ mod tests {
             };
             assert!(validate_artifact(&artifact).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn cleanup_updates_dir_removes_stale_versions_and_preserves_current_keep_and_running_exe() {
+        let temp = tempfile::tempdir().unwrap();
+        let updates_dir = temp.path().join("updates");
+        let old_dir = updates_dir.join("0.7.0");
+        let current_dir = updates_dir.join("0.8.5");
+        let staging_dir = updates_dir.join("0.9.0");
+        let running_dir = updates_dir.join("0.8.4-running");
+        let stray_file = updates_dir.join("stale.tmp");
+
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("ClipIt.zip"), b"old payload").unwrap();
+        fs::create_dir_all(&current_dir).unwrap();
+        fs::write(current_dir.join("install.log"), b"ok").unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(staging_dir.join("ClipIt.zip"), b"staging").unwrap();
+        fs::create_dir_all(running_dir.join("bin")).unwrap();
+        let running_exe = running_dir.join("bin").join("clip-it");
+        fs::write(&running_exe, b"binary").unwrap();
+        fs::write(&stray_file, b"stray").unwrap();
+
+        cleanup_updates_dir(&updates_dir, "0.8.5", Some("0.9.0"), Some(&running_exe));
+
+        assert!(!old_dir.exists(), "old update dir should be removed");
+        assert!(!stray_file.exists(), "stray file should be removed");
+        assert!(current_dir.exists(), "current version dir must be kept");
+        assert!(staging_dir.exists(), "active staging dir must be kept");
+        assert!(
+            running_exe.exists(),
+            "directory containing current executable must never be removed"
+        );
     }
 }

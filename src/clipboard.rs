@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 use anyhow::Result;
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -7,6 +11,54 @@ use anyhow::bail;
 use crate::{config::AppConfig, feedback::FeedbackReporter};
 
 const STAGED_IMAGE_PREFIX: &str = "clipit-image-";
+const STAGED_IMAGE_RETENTION: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageApplyMode {
+    NativeImage,
+    FileFallback,
+}
+
+pub fn staged_image_dir() -> PathBuf {
+    std::env::temp_dir().join("clip-it-clipboard")
+}
+
+pub fn received_image_cache_dir() -> PathBuf {
+    staged_image_dir().join("incoming")
+}
+
+pub fn prune_staged_images() {
+    prune_staged_images_in(
+        &staged_image_dir(),
+        SystemTime::now(),
+        STAGED_IMAGE_RETENTION,
+    );
+}
+
+fn prune_staged_images_in(dir: &Path, now: SystemTime, retention: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_staged = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(STAGED_IMAGE_PREFIX));
+        if !is_staged {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now
+                .duration_since(modified)
+                .is_ok_and(|age| age > retention)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 pub fn is_staged_clipboard_image(paths: &[PathBuf]) -> bool {
     paths.len() == 1
@@ -43,7 +95,10 @@ mod desktop {
         transfer::{backoff_delay, send_clipboard_text, send_paths_with_intent},
     };
 
-    use super::{ClipboardBridge, STAGED_IMAGE_PREFIX};
+    use super::{
+        ClipboardBridge, ImageApplyMode, STAGED_IMAGE_PREFIX, STAGED_IMAGE_RETENTION,
+        prune_staged_images_in, staged_image_dir,
+    };
 
     const DUPLICATE_WINDOW: Duration = Duration::from_millis(800);
     const REMOTE_SUPPRESSION_WINDOW: Duration = Duration::from_secs(5);
@@ -53,7 +108,6 @@ mod desktop {
     const SYNC_RETRY_TTL: Duration = Duration::from_secs(30);
     const SYNC_MAX_ATTEMPTS: u32 = 5;
     const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-    const STAGED_IMAGE_RETENTION: Duration = Duration::from_secs(10 * 60);
     const CAPTURE_RETRY_ATTEMPTS: usize = 3;
     const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(80);
 
@@ -643,9 +697,9 @@ mod desktop {
     }
 
     fn stage_clipboard_image(image: &CapturedImage) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join("clip-it-clipboard");
+        let dir = staged_image_dir();
         fs::create_dir_all(&dir).context("创建剪贴板图片缓存目录失败")?;
-        prune_staged_images(&dir);
+        prune_staged_images_in(&dir, SystemTime::now(), STAGED_IMAGE_RETENTION);
         let filename = format!(
             "{STAGED_IMAGE_PREFIX}{}.{}",
             Uuid::new_v4().simple(),
@@ -654,31 +708,6 @@ mod desktop {
         let path = dir.join(filename);
         fs::write(&path, &image.bytes).context("写入剪贴板临时图片失败")?;
         Ok(path)
-    }
-
-    fn prune_staged_images(dir: &Path) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let now = SystemTime::now();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_staged = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(STAGED_IMAGE_PREFIX));
-            if !is_staged {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && now
-                    .duration_since(modified)
-                    .is_ok_and(|age| age > STAGED_IMAGE_RETENTION)
-            {
-                let _ = fs::remove_file(path);
-            }
-        }
     }
 
     fn watch_clipboard(
@@ -1112,22 +1141,47 @@ mod desktop {
             .map_err(|error| anyhow::anyhow!("写入远端文件剪贴板失败: {error}"))
     }
 
-    pub(super) fn apply_image_file(bridge: &ClipboardBridge, path: &Path) -> Result<()> {
+    pub(super) fn apply_image_file(
+        bridge: &ClipboardBridge,
+        path: &Path,
+    ) -> Result<ImageApplyMode> {
+        apply_image_file_with(
+            &bridge.state,
+            path,
+            |image| {
+                ClipboardContext::new()
+                    .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
+                    .set_image(image)
+                    .map_err(|error| anyhow::anyhow!("写入远端图片剪贴板失败: {error}"))
+            },
+            |paths| apply_files(bridge, paths),
+        )
+    }
+
+    fn apply_image_file_with(
+        state: &Arc<Mutex<ClipboardState>>,
+        path: &Path,
+        set_image: impl FnOnce(RustImageData) -> Result<()>,
+        set_files: impl FnOnce(&[PathBuf]) -> Result<()>,
+    ) -> Result<ImageApplyMode> {
         let bytes = fs::read(path).context("读取接收的剪贴板图片失败")?;
-        mark_remote(&bridge.state, image_fingerprint(&bytes));
-        mark_remote(&bridge.state, files_fingerprint(&[path.to_path_buf()]));
+        mark_remote(state, image_fingerprint(&bytes));
+        mark_remote(state, files_fingerprint(&[path.to_path_buf()]));
         if let Ok(image) = RustImageData::from_bytes(&bytes)
             && !image.is_empty()
         {
             if let Ok(png) = image.to_png() {
-                mark_remote(&bridge.state, image_fingerprint(png.get_bytes()));
+                mark_remote(state, image_fingerprint(png.get_bytes()));
             }
-            return ClipboardContext::new()
-                .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
-                .set_image(image)
-                .map_err(|error| anyhow::anyhow!("写入远端图片剪贴板失败: {error}"));
+            match set_image(image) {
+                Ok(()) => return Ok(ImageApplyMode::NativeImage),
+                Err(error) => {
+                    eprintln!("写入原生图片剪贴板失败，回退为文件引用: {error:#}");
+                }
+            }
         }
-        apply_files(bridge, &[path.to_path_buf()])
+        set_files(&[path.to_path_buf()])?;
+        Ok(ImageApplyMode::FileFallback)
     }
 
     fn should_skip(state: &Arc<Mutex<ClipboardState>>, fingerprint: [u8; 32]) -> bool {
@@ -2091,6 +2145,125 @@ mod desktop {
             offline_server.abort();
             let _ = std::fs::remove_dir_all(root);
         }
+
+        #[test]
+        fn apply_image_file_returns_native_mode_when_set_image_succeeds() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("clipit-image-ok.png");
+            fs::write(&path, SAMPLE_PNG).unwrap();
+            let state = Arc::new(Mutex::new(ClipboardState::default()));
+            let mut fell_back = false;
+
+            let mode = apply_image_file_with(
+                &state,
+                &path,
+                |_| Ok(()),
+                |_| {
+                    fell_back = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(mode, ImageApplyMode::NativeImage);
+            assert!(!fell_back);
+        }
+
+        #[test]
+        fn apply_image_file_falls_back_to_set_files_when_set_image_fails() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("clipit-image-fallback.png");
+            fs::write(&path, SAMPLE_PNG).unwrap();
+            let state = Arc::new(Mutex::new(ClipboardState::default()));
+            let mut fallback_paths = Vec::new();
+
+            let mode = apply_image_file_with(
+                &state,
+                &path,
+                |_| Err(anyhow::anyhow!("clipboard backend rejected bitmap")),
+                |paths| {
+                    fallback_paths = paths.to_vec();
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(mode, ImageApplyMode::FileFallback);
+            assert_eq!(fallback_paths, vec![path]);
+        }
+
+        #[test]
+        fn apply_image_file_falls_back_to_set_files_for_unreadable_image_format() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("clipit-image-svg.svg");
+            fs::write(&path, b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+            let state = Arc::new(Mutex::new(ClipboardState::default()));
+            let mut set_image_called = false;
+            let mut fallback_paths = Vec::new();
+
+            let mode = apply_image_file_with(
+                &state,
+                &path,
+                |_| {
+                    set_image_called = true;
+                    Ok(())
+                },
+                |paths| {
+                    fallback_paths = paths.to_vec();
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(mode, ImageApplyMode::FileFallback);
+            assert!(!set_image_called);
+            assert_eq!(fallback_paths, vec![path]);
+        }
+
+        #[test]
+        fn prune_staged_images_removes_expired_files_and_preserves_recent_and_subdirs() {
+            let temp = tempfile::tempdir().unwrap();
+            let expired = temp.path().join("clipit-image-expired.png");
+            let fresh = temp.path().join("clipit-image-fresh.png");
+            let unrelated = temp.path().join("other-file.png");
+            let incoming_dir = temp.path().join("incoming");
+            let staged_named_dir = temp.path().join("clipit-image-subdir");
+            fs::write(&expired, b"old").unwrap();
+            fs::write(&fresh, b"new").unwrap();
+            fs::write(&unrelated, b"keep").unwrap();
+            fs::create_dir_all(&incoming_dir).unwrap();
+            fs::create_dir_all(&staged_named_dir).unwrap();
+
+            // Simulate `now` being 20 minutes after `expired` was written, while `fresh`
+            // is only 1 minute old (by checking with a synthetic `now` relative to fresh's mtime).
+            let base_mtime = fs::metadata(&expired).unwrap().modified().unwrap();
+            // Make `expired` appear old by shifting `now` forward for a first pass?
+            // Instead, set `expired` mtime back using std::fs::File::set_modified (stable since Rust 1.75).
+            let old_time = base_mtime - Duration::from_secs(20 * 60);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&expired)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&unrelated)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+
+            prune_staged_images_in(temp.path(), base_mtime, Duration::from_secs(10 * 60));
+
+            assert!(!expired.exists(), "expired staged image must be removed");
+            assert!(fresh.exists(), "fresh staged image must be preserved");
+            assert!(unrelated.exists(), "non-staged file must be preserved");
+            assert!(incoming_dir.is_dir(), "incoming subdir must be preserved");
+            assert!(
+                staged_named_dir.is_dir(),
+                "directories must never be removed by file pruning"
+            );
+        }
     }
 }
 
@@ -2125,7 +2298,7 @@ impl ClipboardBridge {
         }
     }
 
-    pub fn apply_image_file(&self, path: &Path) -> Result<()> {
+    pub fn apply_image_file(&self, path: &Path) -> Result<ImageApplyMode> {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         return desktop::apply_image_file(self, path);
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]

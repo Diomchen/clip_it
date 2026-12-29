@@ -249,6 +249,56 @@ async fn changed_config(config: &AppConfig) -> AppConfig {
     }
 }
 
+const STORAGE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn run_storage_maintenance_once(
+    config_dir: PathBuf,
+    download_dir: PathBuf,
+    registry: transfer::TransferRegistry,
+) {
+    registry.prune_stale_sessions().await;
+    let active_roots = registry.active_transfer_roots().await;
+    let clipboard_cache_dir = clipboard::received_image_cache_dir();
+    let _ = tokio::task::spawn_blocking(move || {
+        clipboard::prune_staged_images();
+        transfer::cleanup_stale_transfers_on_disk(
+            &download_dir,
+            &clipboard_cache_dir,
+            &active_roots,
+        );
+        update::cleanup_old_updates(&config_dir);
+    })
+    .await;
+}
+
+fn spawn_storage_maintenance(
+    config_dir: PathBuf,
+    download_dir: PathBuf,
+    registry: transfer::TransferRegistry,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(STORAGE_MAINTENANCE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            run_storage_maintenance_once(
+                config_dir.clone(),
+                download_dir.clone(),
+                registry.clone(),
+            )
+            .await;
+        }
+    }))
+}
+
 async fn serve(mut config: AppConfig, mut policy: ReceivePolicy) -> Result<()> {
     // The tray is the only writer of this pipe. If it crashes, don't leave
     // an orphan bound to the port, even while waiting for the network.
@@ -305,6 +355,11 @@ async fn serve(mut config: AppConfig, mut policy: ReceivePolicy) -> Result<()> {
     // Keep the listener, in-flight chunks and confirmations alive across
     // profile/policy edits. Only a port or watcher change needs a new child.
     let registry = transfer::TransferRegistry::default();
+    let _maintenance = spawn_storage_maintenance(
+        config.config_dir.clone(),
+        config.download_dir.clone(),
+        registry.clone(),
+    );
     loop {
         let discovery = Discovery::new(&config);
         let updated = tokio::select! {
