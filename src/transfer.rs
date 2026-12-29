@@ -20,7 +20,7 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::{
-    clipboard::ClipboardBridge,
+    clipboard::{ClipboardBridge, ImageApplyMode},
     config::{
         AppConfig, Identity, PairedDevice, PairedDevices, ReceivePolicy, TrustedDevice,
         TrustedDevices,
@@ -50,6 +50,14 @@ const CHUNK_RETRY_BASE: Duration = Duration::from_millis(250);
 const CHUNK_RETRY_MAX: Duration = Duration::from_secs(2);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const STALE_PARTIAL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const CLIPBOARD_RECEIVE_CACHE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const CLIPBOARD_RECEIVE_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const INCOMING_DIR_PREFIX: &str = "Incoming-";
+const PARTIAL_FILE_SUFFIX: &str = ".clipit-part";
+const RESUME_FILE_NAME: &str = ".clipit-resume.json";
+const RESUME_TMP_FILE_NAME: &str = ".clipit-resume.json.tmp";
+const RESUME_LOG_FILE_NAME: &str = ".clipit-resume.log";
 
 pub(crate) fn backoff_delay(attempt: u32, base: Duration, max: Duration) -> Duration {
     let shift = attempt.min(10);
@@ -85,10 +93,27 @@ pub(crate) struct TransferRegistry {
     sessions: Arc<AsyncMutex<HashMap<Uuid, Arc<AsyncMutex<ReceiveSession>>>>>,
 }
 
+impl TransferRegistry {
+    pub(crate) async fn active_transfer_roots(&self) -> HashSet<PathBuf> {
+        let sessions: Vec<Arc<AsyncMutex<ReceiveSession>>> =
+            self.sessions.lock().await.values().cloned().collect();
+        let mut roots = HashSet::with_capacity(sessions.len());
+        for session in sessions {
+            roots.insert(session.lock().await.transfer_root.clone());
+        }
+        roots
+    }
+
+    pub(crate) async fn prune_stale_sessions(&self) {
+        prune_stale_sessions(self, SESSION_IDLE_TIMEOUT).await;
+    }
+}
+
 struct ReceiveSession {
     manifest: Manifest,
     safe_entries: Vec<PathBuf>,
     transfer_root: PathBuf,
+    is_staged_clipboard_image: bool,
     resume_path: PathBuf,
     resume_log_path: PathBuf,
     resume_io: Arc<AsyncMutex<()>>,
@@ -121,6 +146,7 @@ pub async fn receive_loop(
     feedback: FeedbackReporter,
 ) -> Result<()> {
     let download_dir = Arc::new(config.download_dir);
+    let clipboard_cache_dir = Arc::new(crate::clipboard::received_image_cache_dir());
     let devices = DeviceStores {
         identity: config.identity,
         clipboard_sync: config.settings.clipboard_sync,
@@ -138,6 +164,7 @@ pub async fn receive_loop(
             }
         };
         let download_dir = Arc::clone(&download_dir);
+        let clipboard_cache_dir = Arc::clone(&clipboard_cache_dir);
         let devices = devices.clone();
         let clipboard = clipboard.clone();
         let registry = registry.clone();
@@ -147,6 +174,7 @@ pub async fn receive_loop(
                 stream,
                 peer,
                 &download_dir,
+                &clipboard_cache_dir,
                 policy,
                 &devices,
                 &clipboard,
@@ -166,6 +194,7 @@ async fn receive_one(
     mut stream: TcpStream,
     peer: SocketAddr,
     download_dir: &Path,
+    clipboard_cache_dir: &Path,
     policy: ReceivePolicy,
     devices: &DeviceStores,
     clipboard: &ClipboardBridge,
@@ -182,6 +211,7 @@ async fn receive_one(
                 stream,
                 peer,
                 download_dir,
+                clipboard_cache_dir,
                 policy,
                 devices,
                 registry,
@@ -402,6 +432,7 @@ async fn receive_files(
     mut stream: TcpStream,
     peer: SocketAddr,
     download_dir: &Path,
+    clipboard_cache_dir: &Path,
     policy: ReceivePolicy,
     devices: &DeviceStores,
     registry: &TransferRegistry,
@@ -461,7 +492,8 @@ async fn receive_files(
         return Ok(());
     }
 
-    let session = prepare_receive_session(download_dir, manifest, safe_entries).await?;
+    let session =
+        prepare_receive_session(download_dir, clipboard_cache_dir, manifest, safe_entries).await?;
     let missing_chunks = {
         let session = session.lock().await;
         expected_chunks(&session.manifest)
@@ -537,15 +569,34 @@ async fn prune_stale_sessions(registry: &TransferRegistry, max_idle: Duration) {
     }
 }
 
+fn is_staged_clipboard_image_manifest(manifest: &Manifest, safe_entries: &[PathBuf]) -> bool {
+    manifest.intent == TransferIntent::Clipboard
+        && manifest.files.len() == 1
+        && manifest.files[0].kind == EntryKind::File
+        && safe_entries.len() == 1
+        && safe_entries[0].components().count() == 1
+        && crate::clipboard::is_staged_clipboard_image(safe_entries)
+}
+
 async fn prepare_receive_session(
     download_dir: &Path,
+    clipboard_cache_dir: &Path,
     manifest: Manifest,
     safe_entries: Vec<PathBuf>,
 ) -> Result<Arc<AsyncMutex<ReceiveSession>>> {
-    let transfer_root = download_dir.join(format!("Incoming-{}", manifest.transfer_id.simple()));
+    let is_staged_clipboard_image = is_staged_clipboard_image_manifest(&manifest, &safe_entries);
+    let base_dir = if is_staged_clipboard_image {
+        clipboard_cache_dir
+    } else {
+        download_dir
+    };
+    let transfer_root = base_dir.join(format!(
+        "{INCOMING_DIR_PREFIX}{}",
+        manifest.transfer_id.simple()
+    ));
     fs::create_dir_all(&transfer_root).await?;
-    let resume_path = transfer_root.join(".clipit-resume.json");
-    let resume_log_path = transfer_root.join(".clipit-resume.log");
+    let resume_path = transfer_root.join(RESUME_FILE_NAME);
+    let resume_log_path = transfer_root.join(RESUME_LOG_FILE_NAME);
     let fingerprint = manifest_fingerprint(&manifest)?;
     let mut completed = load_resume(
         &resume_path,
@@ -599,6 +650,7 @@ async fn prepare_receive_session(
         manifest,
         safe_entries,
         transfer_root,
+        is_staged_clipboard_image,
         resume_path,
         resume_log_path,
         resume_io: Arc::new(AsyncMutex::new(())),
@@ -608,6 +660,192 @@ async fn prepare_receive_session(
     };
     persist_resume(&session).await?;
     Ok(Arc::new(AsyncMutex::new(session)))
+}
+
+pub fn cleanup_stale_transfers_on_disk(
+    download_dir: &Path,
+    clipboard_cache_dir: &Path,
+    active_roots: &HashSet<PathBuf>,
+) {
+    let now = SystemTime::now();
+    cleanup_stale_partials_in(download_dir, active_roots, now, STALE_PARTIAL_RETENTION);
+    cleanup_clipboard_receive_cache_in(
+        clipboard_cache_dir,
+        active_roots,
+        now,
+        CLIPBOARD_RECEIVE_CACHE_RETENTION,
+        CLIPBOARD_RECEIVE_CACHE_MAX_BYTES,
+    );
+}
+
+fn is_transfer_artifact_name(name: &str) -> bool {
+    name.ends_with(PARTIAL_FILE_SUFFIX)
+        || matches!(
+            name,
+            RESUME_FILE_NAME | RESUME_TMP_FILE_NAME | RESUME_LOG_FILE_NAME
+        )
+}
+
+fn update_latest_mtime(latest: &mut Option<SystemTime>, candidate: SystemTime) {
+    if latest.is_none_or(|current| candidate > current) {
+        *latest = Some(candidate);
+    }
+}
+
+fn cleanup_stale_partials_in(
+    download_dir: &Path,
+    active_roots: &HashSet<PathBuf>,
+    now: SystemTime,
+    retention: Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(download_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if active_roots.contains(&entry_path) {
+            continue;
+        }
+        let is_incoming_dir = entry.file_type().is_ok_and(|ft| ft.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(INCOMING_DIR_PREFIX));
+        if !is_incoming_dir {
+            continue;
+        }
+
+        let mut latest_mtime = std::fs::metadata(&entry_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        let mut artifact_files = Vec::new();
+        let mut subdirs = Vec::new();
+        let mut has_completed_files = false;
+
+        for item in WalkDir::new(&entry_path)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let path = item.path();
+            if let Ok(meta) = item.metadata()
+                && let Ok(modified) = meta.modified()
+            {
+                update_latest_mtime(&mut latest_mtime, modified);
+            }
+            if path == entry_path {
+                continue;
+            }
+            let file_type = item.file_type();
+            if file_type.is_dir() {
+                subdirs.push(path.to_path_buf());
+            } else if file_type.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_transfer_artifact_name)
+            {
+                artifact_files.push(path.to_path_buf());
+            } else {
+                has_completed_files = true;
+            }
+        }
+
+        // Never touch completed user transfers.
+        if artifact_files.is_empty() && has_completed_files {
+            continue;
+        }
+        let is_stale = latest_mtime
+            .is_some_and(|mtime| now.duration_since(mtime).is_ok_and(|age| age > retention));
+        if !is_stale {
+            continue;
+        }
+
+        for file in artifact_files {
+            let _ = std::fs::remove_file(file);
+        }
+        // Remove empty subdirectories bottom-up (deepest paths first).
+        subdirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        for dir in subdirs {
+            let _ = std::fs::remove_dir(dir);
+        }
+        if !has_completed_files {
+            let _ = std::fs::remove_dir(&entry_path);
+        }
+    }
+}
+
+fn entry_mtime_and_size(path: &Path, is_dir: bool) -> (Option<SystemTime>, u64) {
+    if !is_dir {
+        let meta = std::fs::symlink_metadata(path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let size = meta.map_or(0, |m| m.len());
+        return (mtime, size);
+    }
+    let mut latest_mtime = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let mut total_size = 0_u64;
+    for item in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if let Ok(meta) = item.metadata() {
+            if let Ok(modified) = meta.modified() {
+                update_latest_mtime(&mut latest_mtime, modified);
+            }
+            if item.file_type().is_file() {
+                total_size = total_size.saturating_add(meta.len());
+            }
+        }
+    }
+    (latest_mtime, total_size)
+}
+
+fn remove_cache_entry(path: &Path, is_dir: bool) {
+    if is_dir {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn cleanup_clipboard_receive_cache_in(
+    cache_dir: &Path,
+    active_roots: &HashSet<PathBuf>,
+    now: SystemTime,
+    retention: Duration,
+    max_bytes: u64,
+) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut remaining: Vec<(PathBuf, bool, SystemTime, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if active_roots.contains(&path) {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        let (latest_mtime, size) = entry_mtime_and_size(&path, is_dir);
+        let is_stale = latest_mtime
+            .is_some_and(|mtime| now.duration_since(mtime).is_ok_and(|age| age > retention));
+        if is_stale {
+            remove_cache_entry(&path, is_dir);
+        } else {
+            remaining.push((path, is_dir, latest_mtime.unwrap_or(UNIX_EPOCH), size));
+        }
+    }
+
+    let mut total_bytes: u64 = remaining.iter().map(|entry| entry.3).sum();
+    if total_bytes <= max_bytes {
+        return;
+    }
+    remaining.sort_by_key(|entry| entry.2);
+    for (path, is_dir, _, size) in remaining {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        remove_cache_entry(&path, is_dir);
+        total_bytes = total_bytes.saturating_sub(size);
+    }
 }
 
 async fn load_resume(
@@ -844,12 +1082,51 @@ async fn stream_chunk_to_disk(
 }
 
 async fn complete_transfer(
-    mut stream: TcpStream,
+    stream: TcpStream,
     registry: &TransferRegistry,
     clipboard: &ClipboardBridge,
     feedback: &FeedbackReporter,
     message: CompleteTransfer,
 ) -> Result<()> {
+    complete_transfer_with(
+        stream,
+        registry,
+        feedback,
+        message,
+        move |image_path| {
+            let clipboard = clipboard.clone();
+            async move {
+                tokio::task::spawn_blocking(move || clipboard.apply_image_file(&image_path))
+                    .await
+                    .context("剪贴板写入任务异常退出")?
+            }
+        },
+        move |paths| {
+            let clipboard = clipboard.clone();
+            async move {
+                tokio::task::spawn_blocking(move || clipboard.apply_files(&paths))
+                    .await
+                    .context("剪贴板写入任务异常退出")?
+            }
+        },
+    )
+    .await
+}
+
+async fn complete_transfer_with<FImg, FutImg, FFiles, FutFiles>(
+    mut stream: TcpStream,
+    registry: &TransferRegistry,
+    feedback: &FeedbackReporter,
+    message: CompleteTransfer,
+    apply_image: FImg,
+    apply_files: FFiles,
+) -> Result<()>
+where
+    FImg: FnOnce(PathBuf) -> FutImg,
+    FutImg: std::future::Future<Output = Result<ImageApplyMode>>,
+    FFiles: FnOnce(Vec<PathBuf>) -> FutFiles,
+    FutFiles: std::future::Future<Output = Result<()>>,
+{
     if message.version != PROTOCOL_VERSION {
         send_response(&mut stream, false, "协议版本不兼容", 0, 0).await?;
         bail!("unsupported protocol version {}", message.version);
@@ -862,7 +1139,7 @@ async fn complete_transfer(
         .get(&message.transfer_id)
         .cloned()
         .context("传输会话不存在")?;
-    let (files, bytes, transfer_root, clipboard_paths, sender_name) = {
+    let (files, bytes, transfer_root, is_staged_clipboard_image, clipboard_paths, sender_name) = {
         let session = session.lock().await;
         if session.manifest.sender.id != message.sender.id {
             bail!("发送端与传输会话不匹配");
@@ -895,53 +1172,63 @@ async fn complete_transfer(
             files,
             bytes,
             session.transfer_root.clone(),
+            session.is_staged_clipboard_image,
             clipboard_paths,
             session.manifest.sender.name.clone(),
         )
     };
     registry.sessions.lock().await.remove(&message.transfer_id);
     if !clipboard_paths.is_empty() {
-        let clipboard = clipboard.clone();
-        let is_image = crate::clipboard::is_staged_clipboard_image(&clipboard_paths);
-        let apply_result = if is_image {
-            let image_path = clipboard_paths[0].clone();
-            tokio::task::spawn_blocking(move || clipboard.apply_image_file(&image_path)).await
-        } else {
-            tokio::task::spawn_blocking(move || clipboard.apply_files(&clipboard_paths)).await
-        };
+        let is_image = is_staged_clipboard_image
+            || crate::clipboard::is_staged_clipboard_image(&clipboard_paths);
         let item_kind = if is_image {
             SyncItemKind::Image
         } else {
             SyncItemKind::Files
         };
-        match apply_result {
-            Ok(Err(error)) => {
-                eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}");
-                let detail = if is_image {
-                    format!("已接收来自 {sender_name} 的图片，但写入剪贴板失败")
-                } else {
-                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败")
-                };
-                feedback.failed(SyncDirection::Incoming, item_kind, detail);
-            }
-            Err(error) => {
-                eprintln!("文件已接收，但剪贴板写入任务异常退出: {error}");
-                let detail = if is_image {
-                    format!("已接收来自 {sender_name} 的图片，但写入剪贴板失败")
-                } else {
-                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败")
-                };
-                feedback.failed(SyncDirection::Incoming, item_kind, detail);
-            }
-            Ok(Ok(())) => {
-                let detail = if is_image {
+        if is_image {
+            let image_path = clipboard_paths[0].clone();
+            match apply_image(image_path).await {
+                Err(error) => {
+                    eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}");
+                    feedback.failed(
+                        SyncDirection::Incoming,
+                        item_kind,
+                        format!("已接收来自 {sender_name} 的图片，但写入剪贴板失败"),
+                    );
+                }
+                Ok(mode) => {
+                    if mode == ImageApplyMode::NativeImage && is_staged_clipboard_image {
+                        // Image bytes are now stored natively in the OS clipboard;
+                        // remove the temporary staged file and its Incoming-* directory.
+                        let _ = fs::remove_dir_all(&transfer_root).await;
+                    }
                     println!("已将接收的图片写入系统剪贴板，可直接粘贴");
-                    format!("已接收来自 {sender_name} 的图片，可直接粘贴")
-                } else {
+                    feedback.succeeded(
+                        SyncDirection::Incoming,
+                        item_kind,
+                        format!("已接收来自 {sender_name} 的图片，可直接粘贴"),
+                    );
+                }
+            }
+        } else {
+            match apply_files(clipboard_paths).await {
+                Err(error) => {
+                    eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}");
+                    feedback.failed(
+                        SyncDirection::Incoming,
+                        item_kind,
+                        format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败"),
+                    );
+                }
+                Ok(()) => {
                     println!("已将接收的文件写入系统剪贴板，可直接粘贴");
-                    format!("已接收来自 {sender_name} 的 {files} 个文件，可直接粘贴")
-                };
-                feedback.succeeded(SyncDirection::Incoming, item_kind, detail);
+                    feedback.succeeded(
+                        SyncDirection::Incoming,
+                        item_kind,
+                        format!("已接收来自 {sender_name} 的 {files} 个文件，可直接粘贴"),
+                    );
+                }
             }
         }
     } else {
@@ -1959,18 +2246,27 @@ mod tests {
             offset: 0,
             length: 1024 * 1024,
         };
-        let session =
-            prepare_receive_session(&root, manifest.clone(), vec![PathBuf::from("large.bin")])
-                .await
-                .unwrap();
+        let session = prepare_receive_session(
+            &root,
+            &root.join("clipboard-cache"),
+            manifest.clone(),
+            vec![PathBuf::from("large.bin")],
+        )
+        .await
+        .unwrap();
         {
             let mut session = session.lock().await;
             session.completed.insert(first.clone());
             persist_resume(&session).await.unwrap();
         }
-        let resumed = prepare_receive_session(&root, manifest, vec![PathBuf::from("large.bin")])
-            .await
-            .unwrap();
+        let resumed = prepare_receive_session(
+            &root,
+            &root.join("clipboard-cache"),
+            manifest,
+            vec![PathBuf::from("large.bin")],
+        )
+        .await
+        .unwrap();
         assert!(resumed.lock().await.completed.contains(&first));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2021,9 +2317,14 @@ mod tests {
                 kind: EntryKind::File,
             }],
         };
-        let session = prepare_receive_session(&root, manifest, vec![PathBuf::from("stalled.bin")])
-            .await
-            .unwrap();
+        let session = prepare_receive_session(
+            &root,
+            &root.join("clipboard-cache"),
+            manifest,
+            vec![PathBuf::from("stalled.bin")],
+        )
+        .await
+        .unwrap();
         let registry = TransferRegistry::default();
         registry.sessions.lock().await.insert(transfer_id, session);
 
@@ -2205,9 +2506,14 @@ mod tests {
                     kind: EntryKind::File,
                 }],
             };
-            let session = prepare_receive_session(&root, manifest, vec![PathBuf::from("a.txt")])
-                .await
-                .unwrap();
+            let session = prepare_receive_session(
+                &root,
+                &root.join("clipboard-cache"),
+                manifest,
+                vec![PathBuf::from("a.txt")],
+            )
+            .await
+            .unwrap();
             if !age.is_zero() {
                 session.lock().await.last_activity = Instant::now() - age;
             }
@@ -2306,10 +2612,14 @@ mod tests {
                 kind: EntryKind::File,
             }],
         };
-        let session =
-            prepare_receive_session(&root, manifest.clone(), vec![PathBuf::from("huge.bin")])
-                .await
-                .unwrap();
+        let session = prepare_receive_session(
+            &root,
+            &root.join("clipboard-cache"),
+            manifest.clone(),
+            vec![PathBuf::from("huge.bin")],
+        )
+        .await
+        .unwrap();
         let (log_path, resume_io) = {
             let guard = session.lock().await;
             (guard.resume_log_path.clone(), Arc::clone(&guard.resume_io))
@@ -2338,9 +2648,14 @@ mod tests {
             "resume journal should grow linearly, got {log_size} bytes"
         );
 
-        let resumed = prepare_receive_session(&root, manifest, vec![PathBuf::from("huge.bin")])
-            .await
-            .unwrap();
+        let resumed = prepare_receive_session(
+            &root,
+            &root.join("clipboard-cache"),
+            manifest,
+            vec![PathBuf::from("huge.bin")],
+        )
+        .await
+        .unwrap();
         assert_eq!(resumed.lock().await.completed.len(), chunk_count as usize);
         assert!(
             !log_path.exists(),
@@ -2484,5 +2799,343 @@ mod tests {
             expected_image_hash
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn staged_clipboard_image_routes_to_cache_and_cleans_up_only_on_native_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let download_dir = temp.path().join("downloads");
+        let clipboard_cache_dir = temp.path().join("clipboard-cache");
+        std::fs::create_dir_all(&download_dir).unwrap();
+        std::fs::create_dir_all(&clipboard_cache_dir).unwrap();
+
+        let sender_id = Uuid::new_v4();
+        let make_manifest = |transfer_id: Uuid, intent: TransferIntent, filename: &str| Manifest {
+            version: PROTOCOL_VERSION,
+            sender: SenderIdentity {
+                id: sender_id,
+                name: "Sender".into(),
+            },
+            intent,
+            transfer_id,
+            chunk_size: 1024 * 1024,
+            files: vec![FileEntry {
+                relative_path: filename.into(),
+                size: 4,
+                modified_millis: 1,
+                kind: EntryKind::File,
+            }],
+        };
+
+        // 1. Staged clipboard image -> routed to clipboard_cache_dir, cleaned up after NativeImage.
+        let native_id = Uuid::new_v4();
+        let native_manifest = make_manifest(
+            native_id,
+            TransferIntent::Clipboard,
+            "clipit-image-native.png",
+        );
+        let native_session = prepare_receive_session(
+            &download_dir,
+            &clipboard_cache_dir,
+            native_manifest,
+            vec![PathBuf::from("clipit-image-native.png")],
+        )
+        .await
+        .unwrap();
+        let native_root = {
+            let mut guard = native_session.lock().await;
+            assert!(guard.is_staged_clipboard_image);
+            assert!(guard.transfer_root.starts_with(&clipboard_cache_dir));
+            assert!(!guard.transfer_root.starts_with(&download_dir));
+            let part = partial_path(&guard.transfer_root.join("clipit-image-native.png")).unwrap();
+            std::fs::write(&part, b"data").unwrap();
+            guard.completed.insert(ChunkRange {
+                file_index: 0,
+                offset: 0,
+                length: 4,
+            });
+            guard.transfer_root.clone()
+        };
+        let registry = TransferRegistry::default();
+        registry
+            .sessions
+            .lock()
+            .await
+            .insert(native_id, native_session);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let resp: Response = read_json(&mut client).await.unwrap();
+            assert!(resp.ok);
+        };
+        let server_fut = async {
+            let (server_stream, _) = listener.accept().await.unwrap();
+            complete_transfer_with(
+                server_stream,
+                &registry,
+                &FeedbackReporter::default(),
+                CompleteTransfer {
+                    version: PROTOCOL_VERSION,
+                    sender: SenderIdentity {
+                        id: sender_id,
+                        name: "Sender".into(),
+                    },
+                    transfer_id: native_id,
+                },
+                |_| async { Ok(ImageApplyMode::NativeImage) },
+                |_| async { panic!("should not use apply_files for staged image") },
+            )
+            .await
+            .unwrap();
+        };
+        tokio::join!(client_fut, server_fut);
+        assert!(
+            !native_root.exists(),
+            "native clipboard image apply must clean up staged file and Incoming-* dir"
+        );
+        assert_eq!(std::fs::read_dir(&download_dir).unwrap().count(), 0);
+
+        // 2. Staged clipboard image with FileFallback -> stays in clipboard_cache_dir (not deleted).
+        let fallback_id = Uuid::new_v4();
+        let fallback_manifest = make_manifest(
+            fallback_id,
+            TransferIntent::Clipboard,
+            "clipit-image-fallback.png",
+        );
+        let fallback_session = prepare_receive_session(
+            &download_dir,
+            &clipboard_cache_dir,
+            fallback_manifest,
+            vec![PathBuf::from("clipit-image-fallback.png")],
+        )
+        .await
+        .unwrap();
+        let fallback_root = {
+            let mut guard = fallback_session.lock().await;
+            let part =
+                partial_path(&guard.transfer_root.join("clipit-image-fallback.png")).unwrap();
+            std::fs::write(&part, b"data").unwrap();
+            guard.completed.insert(ChunkRange {
+                file_index: 0,
+                offset: 0,
+                length: 4,
+            });
+            guard.transfer_root.clone()
+        };
+        registry
+            .sessions
+            .lock()
+            .await
+            .insert(fallback_id, fallback_session);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let resp: Response = read_json(&mut client).await.unwrap();
+            assert!(resp.ok);
+        };
+        let server_fut = async {
+            let (server_stream, _) = listener.accept().await.unwrap();
+            complete_transfer_with(
+                server_stream,
+                &registry,
+                &FeedbackReporter::default(),
+                CompleteTransfer {
+                    version: PROTOCOL_VERSION,
+                    sender: SenderIdentity {
+                        id: sender_id,
+                        name: "Sender".into(),
+                    },
+                    transfer_id: fallback_id,
+                },
+                |_| async { Ok(ImageApplyMode::FileFallback) },
+                |_| async { panic!("should not use apply_files directly") },
+            )
+            .await
+            .unwrap();
+        };
+        tokio::join!(client_fut, server_fut);
+        assert!(
+            fallback_root.join("clipit-image-fallback.png").is_file(),
+            "FileFallback must retain received staged image on disk for OS clipboard reference"
+        );
+        assert_eq!(std::fs::read_dir(&download_dir).unwrap().count(), 0);
+
+        // 3. Regular clipboard file copy (non-staged filename) -> routed to download_dir and kept.
+        let file_id = Uuid::new_v4();
+        let file_manifest = make_manifest(file_id, TransferIntent::Clipboard, "vacation.png");
+        let file_session = prepare_receive_session(
+            &download_dir,
+            &clipboard_cache_dir,
+            file_manifest,
+            vec![PathBuf::from("vacation.png")],
+        )
+        .await
+        .unwrap();
+        let file_root = file_session.lock().await.transfer_root.clone();
+        assert!(!file_session.lock().await.is_staged_clipboard_image);
+        assert!(file_root.starts_with(&download_dir));
+    }
+
+    #[test]
+    fn cleanup_stale_partials_removes_old_artifacts_and_preserves_active_recent_and_completed() {
+        let temp = tempfile::tempdir().unwrap();
+        let download_dir = temp.path();
+
+        let set_old = |path: &Path, age: Duration| {
+            let mtime = SystemTime::now() - age;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+
+        // 1. Stale incomplete transfer (> 7 days) -> should be fully removed.
+        let stale_dir = download_dir.join("Incoming-stale1");
+        std::fs::create_dir_all(stale_dir.join("nested")).unwrap();
+        let stale_part = stale_dir.join("nested").join(".big.bin.clipit-part");
+        let stale_resume = stale_dir.join(RESUME_FILE_NAME);
+        let stale_log = stale_dir.join(RESUME_LOG_FILE_NAME);
+        std::fs::write(&stale_part, b"partial").unwrap();
+        std::fs::write(&stale_resume, b"{}").unwrap();
+        std::fs::write(&stale_log, b"").unwrap();
+        let eight_days = Duration::from_secs(8 * 24 * 60 * 60);
+        set_old(&stale_part, eight_days);
+        set_old(&stale_resume, eight_days);
+        set_old(&stale_log, eight_days);
+
+        // 2. Active incomplete transfer -> must be preserved even if old.
+        let active_dir = download_dir.join("Incoming-active1");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let active_part = active_dir.join(".active.bin.clipit-part");
+        std::fs::write(&active_part, b"active").unwrap();
+        set_old(&active_part, eight_days);
+
+        // 3. Recent incomplete transfer (< 7 days) -> must be preserved for resume.
+        let recent_dir = download_dir.join("Incoming-recent1");
+        std::fs::create_dir_all(&recent_dir).unwrap();
+        let recent_part = recent_dir.join(".recent.bin.clipit-part");
+        let recent_resume = recent_dir.join(RESUME_FILE_NAME);
+        std::fs::write(&recent_part, b"recent").unwrap();
+        std::fs::write(&recent_resume, b"{}").unwrap();
+
+        // 4. Completed user transfer (> 7 days) -> must NEVER be removed.
+        let completed_dir = download_dir.join("Incoming-done1");
+        std::fs::create_dir_all(&completed_dir).unwrap();
+        let completed_file = completed_dir.join("report.pdf");
+        std::fs::write(&completed_file, b"important user file").unwrap();
+        set_old(&completed_file, eight_days);
+
+        // 5. Mixed dir with both a completed file and a stale partial (> 7 days) ->
+        //    removes stale partial/resume artifacts but preserves completed user file.
+        let mixed_dir = download_dir.join("Incoming-mixed1");
+        std::fs::create_dir_all(&mixed_dir).unwrap();
+        let mixed_done = mixed_dir.join("keep.txt");
+        let mixed_part = mixed_dir.join(".abandoned.bin.clipit-part");
+        std::fs::write(&mixed_done, b"completed").unwrap();
+        std::fs::write(&mixed_part, b"partial").unwrap();
+        set_old(&mixed_done, eight_days);
+        set_old(&mixed_part, eight_days);
+
+        // 6. Unrelated user directory -> must never be touched.
+        let user_dir = download_dir.join("MyFolder");
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let active_roots = HashSet::from([active_dir.clone()]);
+        // Use a `now` 8 days in the future relative to creation so directory mtimes
+        // (which cannot always be set with File::set_modified) are also > 7 days old
+        // for the stale dirs, while recent_dir gets a fresh mtime right at `now`.
+        let now = SystemTime::now() + eight_days;
+        let fresh_time = now - Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&recent_part)
+            .unwrap()
+            .set_modified(fresh_time)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&recent_resume)
+            .unwrap()
+            .set_modified(fresh_time)
+            .unwrap();
+
+        cleanup_stale_partials_in(download_dir, &active_roots, now, STALE_PARTIAL_RETENTION);
+
+        assert!(!stale_dir.exists(), "stale incomplete dir must be removed");
+        assert!(active_part.exists(), "active session must be preserved");
+        assert!(recent_part.exists(), "recent partial must be preserved");
+        assert!(recent_resume.exists(), "recent resume must be preserved");
+        assert!(completed_file.exists(), "completed file must be preserved");
+        assert!(
+            mixed_done.exists(),
+            "completed file in mixed dir must be preserved"
+        );
+        assert!(
+            !mixed_part.exists(),
+            "stale partial in mixed dir must be removed"
+        );
+        assert!(user_dir.is_dir(), "unrelated user dir must be preserved");
+    }
+
+    #[test]
+    fn cleanup_clipboard_receive_cache_enforces_retention_and_size_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path();
+
+        let make_entry = |name: &str, bytes: usize| {
+            let dir = cache_dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("clipit-image-test.png");
+            std::fs::write(&file, vec![1_u8; bytes]).unwrap();
+            (dir, file)
+        };
+
+        let (expired_dir, expired_file) = make_entry("Incoming-expired", 100);
+        let (oldest_dir, oldest_file) = make_entry("Incoming-oldest", 100);
+        let (newest_dir, newest_file) = make_entry("Incoming-newest", 100);
+        let (active_dir, active_file) = make_entry("Incoming-active", 200);
+
+        let now = SystemTime::now() + Duration::from_secs(48 * 60 * 60);
+        let set_time = |file: &Path, time: SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set_time(&expired_file, now - Duration::from_secs(30 * 60 * 60));
+        set_time(&oldest_file, now - Duration::from_secs(5 * 60 * 60));
+        set_time(&newest_file, now - Duration::from_secs(60));
+        set_time(&active_file, now - Duration::from_secs(40 * 60 * 60));
+
+        let active_roots = HashSet::from([active_dir.clone()]);
+        cleanup_clipboard_receive_cache_in(
+            cache_dir,
+            &active_roots,
+            now,
+            Duration::from_secs(24 * 60 * 60),
+            120,
+        );
+
+        assert!(!expired_dir.exists(), "expired cache dir must be removed");
+        assert!(
+            !oldest_dir.exists(),
+            "oldest cache dir should be evicted to respect size cap"
+        );
+        assert!(
+            newest_dir.exists(),
+            "newest cache dir within size cap must be kept"
+        );
+        assert!(
+            active_dir.exists(),
+            "active clipboard image transfer must never be removed"
+        );
     }
 }

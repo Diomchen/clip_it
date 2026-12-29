@@ -1,6 +1,7 @@
 use std::{
     fs::OpenOptions,
     net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -341,12 +342,42 @@ fn install_update(
     });
 }
 
+const MAX_SERVICE_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+fn backup_log_path(log_path: &Path) -> PathBuf {
+    let mut name = log_path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+fn rotate_log_if_needed(log_path: &Path, max_bytes: u64) {
+    let Ok(meta) = std::fs::metadata(log_path) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() <= max_bytes {
+        return;
+    }
+    let backup_path = backup_log_path(log_path);
+    // On Windows, `fs::rename` fails if the destination already exists.
+    if let Err(error) = std::fs::remove_file(&backup_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("清理旧服务日志备份失败: {error}");
+        return;
+    }
+    if let Err(error) = std::fs::rename(log_path, &backup_path) {
+        eprintln!("轮转服务日志失败: {error}");
+    }
+}
+
 fn spawn_service(config: &AppConfig, feedback_ipc: Option<&(u16, String)>) -> Result<Child> {
     std::fs::create_dir_all(&config.config_dir)?;
+    let log_path = config.config_dir.join("service.log");
+    rotate_log_if_needed(&log_path, MAX_SERVICE_LOG_BYTES);
     let log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(config.config_dir.join("service.log"))?;
+        .open(&log_path)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("serve")
@@ -544,4 +575,58 @@ fn open_path(path: &std::path::Path) -> Result<()> {
 fn open_path(path: &std::path::Path) -> Result<()> {
     Command::new("xdg-open").arg(path).spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_log_skips_missing_or_small_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("service.log");
+        let backup_path = backup_log_path(&log_path);
+
+        // Missing file is a no-op.
+        rotate_log_if_needed(&log_path, 16);
+        assert!(!log_path.exists());
+        assert!(!backup_path.exists());
+
+        // File at or below threshold is left untouched.
+        std::fs::write(&log_path, vec![b'a'; 16]).unwrap();
+        rotate_log_if_needed(&log_path, 16);
+        assert_eq!(std::fs::read(&log_path).unwrap().len(), 16);
+        assert!(!backup_path.exists());
+    }
+
+    #[test]
+    fn rotate_log_replaces_existing_backup_cross_platform() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("service.log");
+        let backup_path = backup_log_path(&log_path);
+
+        std::fs::write(&backup_path, b"older backup").unwrap();
+        std::fs::write(&log_path, b"0123456789abcdefX").unwrap();
+
+        rotate_log_if_needed(&log_path, 16);
+
+        assert!(!log_path.exists(), "rotated log should be moved to backup");
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"0123456789abcdefX");
+    }
+
+    #[test]
+    fn rotate_log_handles_unremovable_backup_gracefully() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("service.log");
+        let backup_path = backup_log_path(&log_path);
+
+        // Make backup_path a non-empty directory so remove_file fails across platforms.
+        std::fs::create_dir_all(&backup_path).unwrap();
+        std::fs::write(backup_path.join("blocker"), b"x").unwrap();
+        std::fs::write(&log_path, b"0123456789abcdefX").unwrap();
+
+        // Must not panic or block service startup.
+        rotate_log_if_needed(&log_path, 16);
+        assert!(log_path.exists());
+    }
 }
