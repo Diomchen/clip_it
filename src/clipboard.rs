@@ -1305,14 +1305,28 @@ mod desktop {
 
         #[test]
         fn converts_file_uris_across_platforms() {
-            assert_eq!(
-                clipboard_path("file:///tmp/a%20b.txt".into()),
-                Some(PathBuf::from("/tmp/a b.txt"))
-            );
-            assert_eq!(
-                clipboard_path("/tmp/plain.txt".into()),
-                Some(PathBuf::from("/tmp/plain.txt"))
-            );
+            #[cfg(windows)]
+            {
+                assert_eq!(
+                    clipboard_path("file:///C:/tmp/a%20b.txt".into()),
+                    Some(PathBuf::from(r"C:\tmp\a b.txt"))
+                );
+                assert_eq!(
+                    clipboard_path(r"C:\tmp\plain.txt".into()),
+                    Some(PathBuf::from(r"C:\tmp\plain.txt"))
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                assert_eq!(
+                    clipboard_path("file:///tmp/a%20b.txt".into()),
+                    Some(PathBuf::from("/tmp/a b.txt"))
+                );
+                assert_eq!(
+                    clipboard_path("/tmp/plain.txt".into()),
+                    Some(PathBuf::from("/tmp/plain.txt"))
+                );
+            }
         }
 
         #[test]
