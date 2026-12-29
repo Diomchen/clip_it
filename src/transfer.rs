@@ -501,7 +501,7 @@ async fn receive_files(
             .filter(|chunk| !session.completed.contains(chunk))
             .collect::<Vec<_>>()
     };
-    let (transfer_id, sender_name, file_count) = {
+    let (transfer_id, sender_name, file_count, is_staged_clipboard_image) = {
         let session = session.lock().await;
         let files = session
             .manifest
@@ -513,6 +513,7 @@ async fn receive_files(
             session.manifest.transfer_id,
             session.manifest.sender.name.clone(),
             files,
+            session.is_staged_clipboard_image,
         )
     };
     prune_stale_sessions(registry, SESSION_IDLE_TIMEOUT).await;
@@ -521,11 +522,19 @@ async fn receive_files(
         .lock()
         .await
         .insert(transfer_id, Arc::clone(&session));
-    feedback.started(
-        SyncDirection::Incoming,
-        SyncItemKind::Files,
-        format!("正在接收来自 {sender_name} 的 {file_count} 个文件…"),
-    );
+    if is_staged_clipboard_image {
+        feedback.started(
+            SyncDirection::Incoming,
+            SyncItemKind::Image,
+            format!("正在接收来自 {sender_name} 的图片…"),
+        );
+    } else {
+        feedback.started(
+            SyncDirection::Incoming,
+            SyncItemKind::Files,
+            format!("正在接收来自 {sender_name} 的 {file_count} 个文件…"),
+        );
+    }
     write_json_timeout(
         &mut stream,
         &Response {
