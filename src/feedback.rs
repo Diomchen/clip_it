@@ -508,7 +508,13 @@ impl FeedbackStateMachine {
             return "同步反馈：已关闭".to_owned();
         }
         match &self.visual {
-            FeedbackVisualState::Captured { detail } => format!("已捕获：{detail}"),
+            FeedbackVisualState::Captured { detail } => {
+                if detail.starts_with("已捕获") {
+                    detail.clone()
+                } else {
+                    format!("已捕获：{detail}")
+                }
+            }
             FeedbackVisualState::Syncing { detail, .. } => format!("同步中：{detail}"),
             FeedbackVisualState::Succeeded { detail } => format!("最近同步：{detail}"),
             FeedbackVisualState::Skipped { detail } => format!("最近复制：{detail}"),
@@ -1007,7 +1013,7 @@ mod tests {
                     detail: "已捕获图片，准备同步…".into()
                 }
             );
-            assert_eq!(machine.menu_status_text(), "已捕获：已捕获图片，准备同步…");
+            assert_eq!(machine.menu_status_text(), "已捕获图片，准备同步…");
 
             // Auto-reverts cleanly to Idle if nothing supersedes it
             let tr = machine.tick(t0 + CAPTURED_DISPLAY_DURATION);
