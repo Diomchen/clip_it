@@ -108,8 +108,14 @@ mod desktop {
     const SYNC_RETRY_TTL: Duration = Duration::from_secs(30);
     const SYNC_MAX_ATTEMPTS: u32 = 5;
     const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-    const CAPTURE_RETRY_ATTEMPTS: usize = 3;
-    const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(80);
+    // Uncompressed high-DPI / Retina / 4K-5K TIFF or DIB buffers can exceed 32 MiB
+    // before PNG compression (e.g. 5120x2880 RGBA is ~56 MiB raw, ~2-5 MiB as PNG).
+    const MAX_RAW_CLIPBOARD_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+    const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(40);
+    const CAPTURE_RETRY_BACKOFF_STEPS: &[u32] = &[1, 2, 3, 4, 6, 8];
+    const EMPTY_RETRY_ATTEMPTS: usize = 2;
+    const APPLY_RETRY_ATTEMPTS: usize = 3;
+    const APPLY_RETRY_DELAY: Duration = Duration::from_millis(50);
 
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -219,6 +225,11 @@ mod desktop {
         }
 
         fn has(&self, format: ContentFormat) -> bool {
+            #[cfg(target_os = "windows")]
+            if matches!(format, ContentFormat::Image) {
+                return Clipboard::has(self, ContentFormat::Image)
+                    || windows_has_standard_image_format();
+            }
             Clipboard::has(self, format)
         }
 
@@ -235,13 +246,20 @@ mod desktop {
         }
 
         fn get_image_png(&self) -> Option<Vec<u8>> {
-            let image = Clipboard::get_image(self).ok()?;
-            if image.is_empty() {
-                return None;
+            if let Ok(image) = Clipboard::get_image(self)
+                && !image.is_empty()
+                && let Ok(png) = image.to_png()
+            {
+                let bytes = png.get_bytes();
+                if !bytes.is_empty() {
+                    return Some(bytes.to_vec());
+                }
             }
-            let png = image.to_png().ok()?;
-            let bytes = png.get_bytes();
-            (!bytes.is_empty()).then(|| bytes.to_vec())
+            #[cfg(target_os = "windows")]
+            if let Some(bytes) = windows_read_standard_image_png() {
+                return Some(bytes);
+            }
+            None
         }
 
         fn get_buffer(&self, format: &str) -> Option<Vec<u8>> {
@@ -307,20 +325,39 @@ mod desktop {
         reader: &dyn ClipboardReader,
         retry_delay: Duration,
     ) -> CaptureReadResult {
-        for attempt in 0..CAPTURE_RETRY_ATTEMPTS {
+        let max_attempts = CAPTURE_RETRY_BACKOFF_STEPS.len() + 1;
+        let mut empty_retries = 0_usize;
+
+        for attempt in 0..max_attempts {
             match capture_from_reader(reader) {
                 CaptureReadResult::TransientFailure { advertised_image } => {
-                    if attempt + 1 < CAPTURE_RETRY_ATTEMPTS {
+                    if let Some(&multiplier) = CAPTURE_RETRY_BACKOFF_STEPS.get(attempt) {
                         if !retry_delay.is_zero() {
-                            std::thread::sleep(retry_delay);
+                            std::thread::sleep(retry_delay.saturating_mul(multiplier));
                         }
                         continue;
                     }
                     if advertised_image {
+                        let formats = reader.available_formats();
+                        eprintln!(
+                            "捕获剪贴板图片失败（已重试 {max_attempts} 次），可用格式: {formats:?}"
+                        );
                         return CaptureReadResult::Error {
                             item_kind: SyncItemKind::Image,
                             reason: "捕获图片失败：未能读取剪贴板图像数据".into(),
                         };
+                    }
+                    return CaptureReadResult::Empty;
+                }
+                CaptureReadResult::Empty => {
+                    if empty_retries < EMPTY_RETRY_ATTEMPTS
+                        && let Some(&multiplier) = CAPTURE_RETRY_BACKOFF_STEPS.get(attempt)
+                    {
+                        empty_retries += 1;
+                        if !retry_delay.is_zero() {
+                            std::thread::sleep(retry_delay.saturating_mul(multiplier));
+                        }
+                        continue;
                     }
                     return CaptureReadResult::Empty;
                 }
@@ -335,16 +372,22 @@ mod desktop {
         //    also attach icon thumbnails or filename text alongside file lists).
         //    If `Files` yields no existing local paths (e.g. browser `text/uri-list`
         //    containing an https:// URL), fall through instead of dropping the copy.
+        let mut files_read_failed = false;
         if reader.has(ContentFormat::Files) {
-            let paths = reader
-                .get_files()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(clipboard_path)
-                .filter(|path| path.exists())
-                .collect::<Vec<_>>();
-            if !paths.is_empty() {
-                return CaptureReadResult::Captured(CapturedPayload::Files(paths));
+            match reader.get_files() {
+                Some(raw_files) => {
+                    let paths = raw_files
+                        .into_iter()
+                        .filter_map(clipboard_path)
+                        .filter(|path| path.exists())
+                        .collect::<Vec<_>>();
+                    if !paths.is_empty() {
+                        return CaptureReadResult::Captured(CapturedPayload::Files(paths));
+                    }
+                }
+                None => {
+                    files_read_failed = true;
+                }
             }
         }
 
@@ -382,7 +425,7 @@ mod desktop {
                 }
             }
             if let Some(html_str) = html.as_deref() {
-                match extract_data_uri_image(html_str) {
+                match extract_html_image(html_str) {
                     Ok(Some(image)) => {
                         return CaptureReadResult::Captured(CapturedPayload::Image(image));
                     }
@@ -400,14 +443,19 @@ mod desktop {
             };
         }
 
-        // 3. HTML-only embedded data:image/... URI fallback (e.g. web apps copying
-        //    `<img src="data:image/png;base64,...">` without writing a native bitmap).
+        // 3. HTML-only embedded data:image/... URI or local file:// <img src> fallback
+        //    (e.g. web apps or chat/screenshot tools writing HTML referencing a temp image).
         if let Some(html_str) = html.as_deref()
-            && plain_text
-                .as_deref()
-                .is_none_or(|t| t.trim().is_empty() || is_data_image_uri(t.trim()))
+            && !has_rtf
+            && plain_text.as_deref().is_none_or(|t| {
+                let trimmed = t.trim();
+                trimmed.is_empty()
+                    || is_data_image_uri(trimmed)
+                    || is_url_or_image_filename(trimmed)
+                    || html_looks_image_only(html_str)
+            })
         {
-            match extract_data_uri_image(html_str) {
+            match extract_html_image(html_str) {
                 Ok(Some(image)) => {
                     return CaptureReadResult::Captured(CapturedPayload::Image(image));
                 }
@@ -432,7 +480,7 @@ mod desktop {
             return CaptureReadResult::Captured(CapturedPayload::Text(text));
         }
 
-        if has_text {
+        if has_text || files_read_failed {
             return CaptureReadResult::TransientFailure {
                 advertised_image: false,
             };
@@ -463,8 +511,25 @@ mod desktop {
         value.len() >= 11 && value[..11].eq_ignore_ascii_case("data:image/")
     }
 
+    fn is_recognized_image_extension(ext: &str) -> bool {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tif"
+                | "tiff"
+                | "svg"
+                | "avif"
+                | "heic"
+        )
+    }
+
     fn is_url_or_image_filename(value: &str) -> bool {
-        if value.contains('\n') || value.contains('\r') {
+        if value.contains('\n') || value.contains('\r') || value.contains('\t') {
             return false;
         }
         let lower = value.to_ascii_lowercase();
@@ -476,23 +541,61 @@ mod desktop {
         {
             return true;
         }
-        !value.contains(' ')
-            && matches!(
-                Path::new(&lower).extension().and_then(|ext| ext.to_str()),
-                Some(
-                    "png"
-                        | "jpg"
-                        | "jpeg"
-                        | "webp"
-                        | "gif"
-                        | "bmp"
-                        | "tif"
-                        | "tiff"
-                        | "svg"
-                        | "avif"
-                        | "heic"
-                )
-            )
+        let Some(ext) = Path::new(&lower).extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        if !is_recognized_image_extension(ext) {
+            return false;
+        }
+        if !value.contains(' ') {
+            return true;
+        }
+        // Screenshot tools (macOS Screenshot, CleanShot, PixPin, WeChat, etc.) often attach
+        // single-line filenames or local paths containing spaces, e.g.
+        // "Screenshot 2026-12-28 at 23.04.26.png" or "C:\Users\...\WeChat Files\...\shot.png".
+        if value.len() > 260 {
+            return false;
+        }
+        let looks_like_path = value.starts_with('/')
+            || value.starts_with("\\\\")
+            || value.starts_with("~/")
+            || (value.len() >= 3
+                && value.as_bytes()[0].is_ascii_alphabetic()
+                && value.as_bytes()[1] == b':'
+                && matches!(value.as_bytes()[2], b'\\' | b'/'));
+        if looks_like_path {
+            return true;
+        }
+        // Reject prose sentences that happen to end with an image filename.
+        !value.contains(", ")
+            && !value.contains("; ")
+            && !value.contains(": ")
+            && !value.contains('?')
+            && !value.contains('!')
+            && !value.contains('，')
+            && !value.contains('。')
+            && !value.contains('；')
+    }
+
+    fn strip_html_block_case_insensitive(input: &str, open_tag: &str, close_tag: &str) -> String {
+        let mut result = String::with_capacity(input.len());
+        let lower = input.to_ascii_lowercase();
+        let mut cursor = 0;
+        while cursor < input.len() {
+            let Some(rel_start) = lower[cursor..].find(open_tag) else {
+                result.push_str(&input[cursor..]);
+                break;
+            };
+            let start = cursor + rel_start;
+            result.push_str(&input[cursor..start]);
+            let search_from = start + open_tag.len();
+            if let Some(rel_end) = lower[search_from..].find(close_tag) {
+                cursor = search_from + rel_end + close_tag.len();
+            } else {
+                break;
+            }
+        }
+        result
     }
 
     fn html_looks_image_only(html: &str) -> bool {
@@ -511,9 +614,14 @@ mod desktop {
         if !body.to_ascii_lowercase().contains("<img") {
             return false;
         }
+        let cleaned = strip_html_block_case_insensitive(body, "<!--", "-->");
+        let cleaned = strip_html_block_case_insensitive(&cleaned, "<head", "</head>");
+        let cleaned = strip_html_block_case_insensitive(&cleaned, "<style", "</style>");
+        let cleaned = strip_html_block_case_insensitive(&cleaned, "<script", "</script>");
+        let cleaned = strip_html_block_case_insensitive(&cleaned, "<title", "</title>");
         let mut visible = String::new();
         let mut in_tag = false;
-        for ch in body.chars() {
+        for ch in cleaned.chars() {
             match ch {
                 '<' => in_tag = true,
                 '>' => in_tag = false,
@@ -521,6 +629,10 @@ mod desktop {
                 _ => {}
             }
         }
+        let visible = visible
+            .replace("&nbsp;", " ")
+            .replace("&#160;", " ")
+            .replace('\u{00a0}', " ");
         visible.trim().is_empty()
     }
 
@@ -533,12 +645,16 @@ mod desktop {
             .trim()
             .to_ascii_lowercase();
         match normalized.as_str() {
-            "image/png" | "png" | "public.png" => Some((0, "png")),
-            "image/jpeg" | "image/jpg" | "jfif" | "public.jpeg" => Some((1, "jpg")),
+            "image/png" | "png" | "public.png" | "pngf" => Some((0, "png")),
+            "image/jpeg" | "image/jpg" | "jfif" | "public.jpeg" | "jpeg" | "jpg" => {
+                Some((1, "jpg"))
+            }
             "image/webp" | "org.webmproject.webp" => Some((2, "webp")),
             "image/gif" | "gif" | "com.compuserve.gif" => Some((3, "gif")),
-            "image/bmp" | "image/x-ms-bmp" | "com.microsoft.bmp" => Some((4, "bmp")),
-            "image/tiff" | "public.tiff" => Some((5, "tiff")),
+            "image/bmp" | "image/x-ms-bmp" | "com.microsoft.bmp" | "bmp" => Some((4, "bmp")),
+            "image/tiff" | "public.tiff" | "tiff" | "next tiff v4.0 pasteboard type" => {
+                Some((5, "tiff"))
+            }
             "image/svg+xml" => Some((6, "svg")),
             "image/avif" | "public.avif" => Some((7, "avif")),
             "image/heic" | "public.heic" => Some((8, "heic")),
@@ -589,7 +705,7 @@ mod desktop {
             if raw.is_empty() {
                 continue;
             }
-            if raw.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            if raw.len() > MAX_RAW_CLIPBOARD_IMAGE_BYTES {
                 return Err("图片超过 32 MiB 同步限制".into());
             }
             if let Some(image) = normalize_image_bytes(raw, default_ext)? {
@@ -600,17 +716,94 @@ mod desktop {
         Ok(None)
     }
 
+    /// Wraps a headerless Windows `CF_DIB` or `CF_DIBV5` buffer in a 14-byte
+    /// `BITMAPFILEHEADER` so standard BMP decoders can parse it reliably.
+    fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+        if dib.len() < 12 {
+            return None;
+        }
+        if dib.starts_with(b"BM") {
+            return Some(dib.to_vec());
+        }
+        let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+        if header_size < 12 || header_size > dib.len() {
+            return None;
+        }
+        let (extra_masks_size, palette_size) = if header_size == 12 {
+            let bit_count = u16::from_le_bytes(dib[10..12].try_into().ok()?);
+            let palette = if bit_count <= 8 {
+                (1_usize << bit_count).checked_mul(3)?
+            } else {
+                0
+            };
+            (0_usize, palette)
+        } else if header_size >= 40 {
+            let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+            let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+            let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+            let extra_masks = if header_size == 40 {
+                match compression {
+                    3 => 12, // BI_BITFIELDS (R, G, B masks)
+                    6 => 16, // BI_ALPHABITFIELDS (R, G, B, A masks)
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let palette_entries = if clr_used > 0 {
+                clr_used
+            } else if bit_count <= 8 {
+                1_usize << bit_count
+            } else {
+                0
+            };
+            let palette = palette_entries.checked_mul(4)?;
+            (extra_masks, palette)
+        } else {
+            return None;
+        };
+
+        let file_header_len = 14_usize;
+        let total_size = file_header_len.checked_add(dib.len())?;
+        let pixel_offset = file_header_len
+            .checked_add(header_size)?
+            .checked_add(extra_masks_size)?
+            .checked_add(palette_size)?;
+        if pixel_offset > total_size {
+            return None;
+        }
+        let bf_size = u32::try_from(total_size).ok()?;
+        let bf_off_bits = u32::try_from(pixel_offset).ok()?;
+
+        let mut bmp = Vec::with_capacity(total_size);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&bf_size.to_le_bytes());
+        bmp.extend_from_slice(&0_u32.to_le_bytes());
+        bmp.extend_from_slice(&bf_off_bits.to_le_bytes());
+        bmp.extend_from_slice(dib);
+        Some(bmp)
+    }
+
     fn normalize_image_bytes(
         raw: Vec<u8>,
         default_ext: &'static str,
     ) -> std::result::Result<Option<CapturedImage>, String> {
         if raw.starts_with(PNG_SIGNATURE) {
+            if raw.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err("图片超过 32 MiB 同步限制".into());
+            }
             return Ok(Some(CapturedImage {
                 bytes: raw,
                 extension: "png",
             }));
         }
-        if let Ok(decoded) = RustImageData::from_bytes(&raw)
+        let candidate_bmp = if default_ext == "bmp" && !raw.starts_with(b"BM") {
+            dib_to_bmp(&raw)
+        } else {
+            None
+        };
+        let decode_slice = candidate_bmp.as_deref().unwrap_or(&raw);
+        if let Ok(decoded) = RustImageData::from_bytes(decode_slice)
             && !decoded.is_empty()
             && let Ok(png) = decoded.to_png()
         {
@@ -625,9 +818,13 @@ mod desktop {
                 }));
             }
         }
-        if is_recognized_encoded_image(&raw, default_ext) {
+        let encoded = candidate_bmp.unwrap_or(raw);
+        if is_recognized_encoded_image(&encoded, default_ext) {
+            if encoded.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err("图片超过 32 MiB 同步限制".into());
+            }
             return Ok(Some(CapturedImage {
-                bytes: raw,
+                bytes: encoded,
                 extension: default_ext,
             }));
         }
@@ -648,6 +845,64 @@ mod desktop {
             "avif" | "heic" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
             _ => false,
         }
+    }
+
+    fn extract_html_image(html: &str) -> std::result::Result<Option<CapturedImage>, String> {
+        if let Some(image) = extract_data_uri_image(html)? {
+            return Ok(Some(image));
+        }
+        extract_html_file_uri_image(html)
+    }
+
+    fn extract_html_file_uri_image(
+        html: &str,
+    ) -> std::result::Result<Option<CapturedImage>, String> {
+        let lower = html.to_ascii_lowercase();
+        if !lower.contains("<img") {
+            return Ok(None);
+        }
+        let Some(start) = lower.find("file://") else {
+            return Ok(None);
+        };
+        let rest = &html[start..];
+        let uri_end = rest
+            .find(['"', '\'', '>', '\r', '\n'])
+            .unwrap_or(rest.len());
+        let uri = rest[..uri_end].trim();
+        let Some(path) = clipboard_path(uri.to_owned()) else {
+            return Ok(None);
+        };
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return Ok(None);
+        };
+        if !is_recognized_image_extension(ext) || !path.is_file() {
+            return Ok(None);
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            return Ok(None);
+        };
+        if meta.len() == 0 {
+            return Ok(None);
+        }
+        if meta.len() > MAX_RAW_CLIPBOARD_IMAGE_BYTES as u64 {
+            return Err("图片超过 32 MiB 同步限制".into());
+        }
+        let Ok(raw) = fs::read(&path) else {
+            return Ok(None);
+        };
+        let default_ext = match ext.to_ascii_lowercase().as_str() {
+            "png" => "png",
+            "jpg" | "jpeg" => "jpg",
+            "webp" => "webp",
+            "gif" => "gif",
+            "bmp" => "bmp",
+            "tif" | "tiff" => "tiff",
+            "svg" => "svg",
+            "avif" => "avif",
+            "heic" => "heic",
+            _ => return Ok(None),
+        };
+        normalize_image_bytes(raw, default_ext)
     }
 
     fn extract_data_uri_image(html: &str) -> std::result::Result<Option<CapturedImage>, String> {
@@ -754,6 +1009,23 @@ mod desktop {
         Ok(())
     }
 
+    fn drain_newer_event(
+        mut event: LocalClipboardEvent,
+        receiver: &mut mpsc::UnboundedReceiver<LocalClipboardEvent>,
+    ) -> LocalClipboardEvent {
+        while let Ok(newer) = receiver.try_recv() {
+            // Do not let a trailing CaptureFailed from a secondary clipboard
+            // notification overwrite a valid captured payload.
+            if matches!(newer, LocalClipboardEvent::CaptureFailed { .. })
+                && !matches!(event, LocalClipboardEvent::CaptureFailed { .. })
+            {
+                continue;
+            }
+            event = newer;
+        }
+        event
+    }
+
     async fn run_sync_loop(
         mut config: AppConfig,
         mut receiver: mpsc::UnboundedReceiver<LocalClipboardEvent>,
@@ -765,36 +1037,30 @@ mod desktop {
         let mut next_event: Option<LocalClipboardEvent> = None;
 
         loop {
-            if let Some(mut event) = next_event.take() {
-                while let Ok(newer) = receiver.try_recv() {
-                    event = newer;
-                }
+            if let Some(event) = next_event.take() {
+                let event = drain_newer_event(event, &mut receiver);
                 pending = Some(PendingSync::new(event, Instant::now()));
             } else if let Some(current) = pending.as_mut() {
                 let retry_at = tokio::time::Instant::from_std(current.next_retry_at);
                 tokio::select! {
                     incoming = receiver.recv() => {
-                        let Some(mut event) = incoming else {
+                        let Some(event) = incoming else {
                             break;
                         };
                         // Keep only the newest clipboard event while a previous network
                         // discovery/transfer is in progress.
-                        while let Ok(newer) = receiver.try_recv() {
-                            event = newer;
-                        }
+                        let event = drain_newer_event(event, &mut receiver);
                         pending = Some(PendingSync::new(event, Instant::now()));
                     }
                     _ = tokio::time::sleep_until(retry_at) => {}
                 }
             } else {
-                let Some(mut event) = receiver.recv().await else {
+                let Some(event) = receiver.recv().await else {
                     break;
                 };
                 // Keep only the newest clipboard event while a previous network
                 // discovery/transfer is in progress.
-                while let Ok(newer) = receiver.try_recv() {
-                    event = newer;
-                }
+                let event = drain_newer_event(event, &mut receiver);
                 pending = Some(PendingSync::new(event, Instant::now()));
             }
 
@@ -1032,18 +1298,25 @@ mod desktop {
                     incoming = receiver.recv(), if stream.is_some() => {
                         // Cancel in-flight probes/UDP fallback cleanly when a newer local
                         // clipboard event arrives, while finishing active transfers.
-                        stream = None;
-                        if fallback_started {
-                            last_udp_fallback = Some(Instant::now());
-                        }
                         match incoming {
-                            Some(mut event) => {
-                                while let Ok(newer) = receiver.try_recv() {
-                                    event = newer;
+                            Some(event) => {
+                                let event = drain_newer_event(event, &mut receiver);
+                                if matches!(event, LocalClipboardEvent::CaptureFailed { .. })
+                                    && !matches!(current.event, LocalClipboardEvent::CaptureFailed { .. })
+                                {
+                                    continue;
+                                }
+                                stream = None;
+                                if fallback_started {
+                                    last_udp_fallback = Some(Instant::now());
                                 }
                                 next_event = Some(event);
                             }
                             None => {
+                                stream = None;
+                                if fallback_started {
+                                    last_udp_fallback = Some(Instant::now());
+                                }
                                 channel_closed = true;
                             }
                         }
@@ -1120,25 +1393,44 @@ mod desktop {
         }
     }
 
+    fn retry_clipboard_write(mut op: impl FnMut() -> Result<()>) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 0..APPLY_RETRY_ATTEMPTS {
+            match op() {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt + 1 < APPLY_RETRY_ATTEMPTS {
+                        std::thread::sleep(APPLY_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("写入系统剪贴板失败")))
+    }
+
     pub(super) fn apply_text(bridge: &ClipboardBridge, text: &str) -> Result<()> {
         mark_remote(&bridge.state, text_fingerprint(text));
-        ClipboardContext::new()
-            .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
-            .set_text(text.to_owned())
-            .map_err(|error| anyhow::anyhow!("写入远端文本剪贴板失败: {error}"))
+        retry_clipboard_write(|| {
+            ClipboardContext::new()
+                .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
+                .set_text(text.to_owned())
+                .map_err(|error| anyhow::anyhow!("写入远端文本剪贴板失败: {error}"))
+        })
     }
 
     pub(super) fn apply_files(bridge: &ClipboardBridge, paths: &[PathBuf]) -> Result<()> {
         mark_remote(&bridge.state, files_fingerprint(paths));
-        ClipboardContext::new()
-            .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
-            .set_files(
-                paths
-                    .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect(),
-            )
-            .map_err(|error| anyhow::anyhow!("写入远端文件剪贴板失败: {error}"))
+        let file_strings: Vec<String> = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        retry_clipboard_write(|| {
+            ClipboardContext::new()
+                .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
+                .set_files(file_strings.clone())
+                .map_err(|error| anyhow::anyhow!("写入远端文件剪贴板失败: {error}"))
+        })
     }
 
     pub(super) fn apply_image_file(
@@ -1149,10 +1441,19 @@ mod desktop {
             &bridge.state,
             path,
             |image| {
-                ClipboardContext::new()
-                    .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
-                    .set_image(image)
-                    .map_err(|error| anyhow::anyhow!("写入远端图片剪贴板失败: {error}"))
+                let bytes = image
+                    .to_png()
+                    .map_err(|error| anyhow::anyhow!("编码远端剪贴板图片失败: {error}"))?
+                    .get_bytes()
+                    .to_vec();
+                retry_clipboard_write(|| {
+                    let decoded = RustImageData::from_bytes(&bytes)
+                        .map_err(|error| anyhow::anyhow!("解码远端剪贴板图片失败: {error}"))?;
+                    ClipboardContext::new()
+                        .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
+                        .set_image(decoded)
+                        .map_err(|error| anyhow::anyhow!("写入远端图片剪贴板失败: {error}"))
+                })
             },
             |paths| apply_files(bridge, paths),
         )
@@ -1229,10 +1530,187 @@ mod desktop {
     }
 
     fn clipboard_path(value: String) -> Option<PathBuf> {
-        if value.starts_with("file://") {
-            return url::Url::parse(&value).ok()?.to_file_path().ok();
+        let cleaned = value.trim_matches(|c: char| matches!(c, '\r' | '\n' | '\0'));
+        if cleaned.is_empty() {
+            return None;
         }
-        Some(PathBuf::from(value))
+        let trimmed = cleaned.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+            return url::Url::parse(trimmed).ok()?.to_file_path().ok();
+        }
+        Some(PathBuf::from(cleaned))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn windows_has_standard_image_format() -> bool {
+        use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+
+        const CF_BITMAP: u32 = 2;
+        const CF_DIB: u32 = 8;
+        const CF_DIBV5: u32 = 17;
+
+        unsafe {
+            IsClipboardFormatAvailable(CF_DIBV5).is_ok()
+                || IsClipboardFormatAvailable(CF_DIB).is_ok()
+                || IsClipboardFormatAvailable(CF_BITMAP).is_ok()
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn windows_read_standard_image_png() -> Option<Vec<u8>> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::Graphics::Gdi::{
+            BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, GetDIBits, GetObjectW,
+            HBITMAP, HGDIOBJ, ReleaseDC,
+        };
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        const CF_BITMAP: u32 = 2;
+        const CF_DIB: u32 = 8;
+        const CF_DIBV5: u32 = 17;
+
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                let _ = unsafe { CloseClipboard() };
+            }
+        }
+
+        let mut opened = false;
+        for attempt in 0..5 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt + 1 < 5 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if !opened {
+            return None;
+        }
+        let _guard = ClipboardGuard;
+
+        // Try CF_DIB first (most universally decoded), then CF_DIBV5, both wrapped in
+        // a valid BITMAPFILEHEADER so image::load_from_memory can parse them reliably.
+        for format in [CF_DIB, CF_DIBV5] {
+            if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+                continue;
+            }
+            let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+                continue;
+            };
+            if handle.is_invalid() {
+                continue;
+            }
+            let hglobal = HGLOBAL(handle.0);
+            let size = unsafe { GlobalSize(hglobal) };
+            if size < 12 || size > MAX_RAW_CLIPBOARD_IMAGE_BYTES {
+                continue;
+            }
+            let ptr = unsafe { GlobalLock(hglobal) };
+            if ptr.is_null() {
+                continue;
+            }
+            let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
+            let _ = unsafe { GlobalUnlock(hglobal) };
+
+            if let Some(bmp) = dib_to_bmp(&raw)
+                && let Ok(decoded) = RustImageData::from_bytes(&bmp)
+                && !decoded.is_empty()
+                && let Ok(png) = decoded.to_png()
+            {
+                let bytes = png.get_bytes();
+                if !bytes.is_empty() {
+                    return Some(bytes.to_vec());
+                }
+            }
+        }
+
+        // Final fallback: read CF_BITMAP via GDI GetDIBits into a 32-bit BI_RGB BMP.
+        if unsafe { IsClipboardFormatAvailable(CF_BITMAP) }.is_err() {
+            return None;
+        }
+        let Ok(handle) = (unsafe { GetClipboardData(CF_BITMAP) }) else {
+            return None;
+        };
+        if handle.is_invalid() {
+            return None;
+        }
+        let mut bm = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                HGDIOBJ(handle.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut BITMAP as *mut _),
+            )
+        };
+        if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            return None;
+        }
+        let width = bm.bmWidth as usize;
+        let height = bm.bmHeight as usize;
+        let pixel_bytes = width.checked_mul(height)?.checked_mul(4)?;
+        if pixel_bytes > MAX_RAW_CLIPBOARD_IMAGE_BYTES {
+            return None;
+        }
+
+        let dc = unsafe { GetDC(None) };
+        if dc.is_invalid() {
+            return None;
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bm.bmWidth,
+                biHeight: bm.bmHeight,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0, // BI_RGB
+                biSizeImage: pixel_bytes as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0_u8; pixel_bytes];
+        let lines = unsafe {
+            GetDIBits(
+                dc,
+                HBITMAP(handle.0),
+                0,
+                bm.bmHeight as u32,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        unsafe {
+            ReleaseDC(None, dc);
+        }
+        if lines == 0 {
+            return None;
+        }
+
+        let header_bytes = unsafe {
+            std::slice::from_raw_parts(
+                &bmi.bmiHeader as *const BITMAPINFOHEADER as *const u8,
+                std::mem::size_of::<BITMAPINFOHEADER>(),
+            )
+        };
+        let mut dib = Vec::with_capacity(header_bytes.len() + pixels.len());
+        dib.extend_from_slice(header_bytes);
+        dib.extend_from_slice(&pixels);
+        let bmp = dib_to_bmp(&dib)?;
+        let decoded = RustImageData::from_bytes(&bmp).ok()?;
+        if decoded.is_empty() {
+            return None;
+        }
+        let png = decoded.to_png().ok()?;
+        let bytes = png.get_bytes();
+        (!bytes.is_empty()).then(|| bytes.to_vec())
     }
 
     fn text_fingerprint(text: &str) -> [u8; 32] {
@@ -2263,6 +2741,332 @@ mod desktop {
                 staged_named_dir.is_dir(),
                 "directories must never be removed by file pruning"
             );
+        }
+
+        #[test]
+        fn screenshot_tool_filename_with_spaces_still_prefers_image() {
+            for companion_text in [
+                "Screenshot 2026-12-28 at 23.04.26.png",
+                "截屏2026-12-28 23.04.26.png",
+                "CleanShot 2026-12-28 at 23.04.26@2x.png",
+                r"C:\Users\Alice\Documents\WeChat Files\wxid_123\Temp\shot 1.png",
+                "/var/folders/ab/cd/T/Screenshot 1.png",
+            ] {
+                let mock = MockClipboard {
+                    formats: vec!["public.tiff".into(), "public.utf8-plain-text".into()],
+                    has_image: true,
+                    has_text: true,
+                    text: Some(companion_text.into()),
+                    image_png: Some(SAMPLE_PNG.to_vec()),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    capture_from_reader(&mock),
+                    CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                        bytes: SAMPLE_PNG.to_vec(),
+                        extension: "png",
+                    })),
+                    "expected screenshot image for companion text: {companion_text}"
+                );
+            }
+
+            // Prose sentences ending with an image filename must still be treated as text.
+            let prose_mock = MockClipboard {
+                formats: vec!["text/plain".into(), "image/png".into()],
+                has_image: true,
+                has_text: true,
+                text: Some("Please check this out, it is chart.png".into()),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&prose_mock),
+                CaptureReadResult::Captured(CapturedPayload::Text(
+                    "Please check this out, it is chart.png".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn html_with_head_style_and_nbsp_around_img_still_prefers_image() {
+            let html = concat!(
+                "<html><head><title>Screenshot</title><style>body{margin:0;}</style></head>",
+                "<body><!-- comment -->&nbsp;<img src=\"file:///tmp/shot.png\" alt=\"Shot\">&nbsp;</body></html>"
+            );
+            assert!(html_looks_image_only(html));
+
+            let mock = MockClipboard {
+                formats: vec!["HTML Format".into(), "CF_UNICODETEXT".into(), "PNG".into()],
+                has_image: true,
+                has_html: true,
+                has_text: true,
+                html: Some(html.into()),
+                text: Some("Shot".into()),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn delayed_empty_then_image_screenshot_capture_succeeds_on_retry() {
+            struct DelayedEmptyClipboard {
+                calls: AtomicUsize,
+            }
+
+            impl ClipboardReader for DelayedEmptyClipboard {
+                fn available_formats(&self) -> Vec<String> {
+                    if self.calls.load(Ordering::SeqCst) >= 2 {
+                        vec!["image/png".into()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+
+                fn has(&self, format: ContentFormat) -> bool {
+                    if matches!(format, ContentFormat::Image) {
+                        let current = self.calls.fetch_add(1, Ordering::SeqCst);
+                        current >= 1
+                    } else {
+                        false
+                    }
+                }
+
+                fn get_files(&self) -> Option<Vec<String>> {
+                    None
+                }
+
+                fn get_text(&self) -> Option<String> {
+                    None
+                }
+
+                fn get_html(&self) -> Option<String> {
+                    None
+                }
+
+                fn get_image_png(&self) -> Option<Vec<u8>> {
+                    Some(SAMPLE_PNG.to_vec())
+                }
+
+                fn get_buffer(&self, _format: &str) -> Option<Vec<u8>> {
+                    None
+                }
+            }
+
+            let reader = DelayedEmptyClipboard {
+                calls: AtomicUsize::new(0),
+            };
+            assert_eq!(
+                capture_with_retries(&reader, Duration::ZERO),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn delayed_promised_image_beyond_three_attempts_succeeds_on_retry() {
+            let mock = MockClipboard {
+                formats: vec!["image/png".into()],
+                has_image: true,
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                image_delay_reads: AtomicUsize::new(5),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_with_retries(&mock, Duration::ZERO),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn locked_files_read_returns_transient_failure_and_retries() {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let path = temp.path().to_path_buf();
+
+            struct LockedFilesClipboard {
+                remaining_failures: AtomicUsize,
+                path: PathBuf,
+            }
+
+            impl ClipboardReader for LockedFilesClipboard {
+                fn available_formats(&self) -> Vec<String> {
+                    Vec::new()
+                }
+
+                fn has(&self, format: ContentFormat) -> bool {
+                    matches!(format, ContentFormat::Files)
+                }
+
+                fn get_files(&self) -> Option<Vec<String>> {
+                    if self.remaining_failures.load(Ordering::SeqCst) > 0 {
+                        self.remaining_failures.fetch_sub(1, Ordering::SeqCst);
+                        return None;
+                    }
+                    Some(vec![self.path.to_string_lossy().into_owned()])
+                }
+
+                fn get_text(&self) -> Option<String> {
+                    None
+                }
+
+                fn get_html(&self) -> Option<String> {
+                    None
+                }
+
+                fn get_image_png(&self) -> Option<Vec<u8>> {
+                    None
+                }
+
+                fn get_buffer(&self, _format: &str) -> Option<Vec<u8>> {
+                    None
+                }
+            }
+
+            let reader = LockedFilesClipboard {
+                remaining_failures: AtomicUsize::new(2),
+                path: path.clone(),
+            };
+            assert_eq!(
+                capture_with_retries(&reader, Duration::ZERO),
+                CaptureReadResult::Captured(CapturedPayload::Files(vec![path]))
+            );
+        }
+
+        #[test]
+        fn dib_to_bmp_wraps_info_bitfields_and_v5_headers() {
+            // 1x1 32bpp BI_RGB BITMAPINFOHEADER (40 bytes) + 4 pixel bytes.
+            let mut dib_v1 = vec![0_u8; 44];
+            dib_v1[0..4].copy_from_slice(&40_u32.to_le_bytes());
+            dib_v1[4..8].copy_from_slice(&1_i32.to_le_bytes());
+            dib_v1[8..12].copy_from_slice(&1_i32.to_le_bytes());
+            dib_v1[12..14].copy_from_slice(&1_u16.to_le_bytes());
+            dib_v1[14..16].copy_from_slice(&32_u16.to_le_bytes());
+            let bmp_v1 = dib_to_bmp(&dib_v1).expect("valid BITMAPINFOHEADER DIB");
+            assert_eq!(&bmp_v1[0..2], b"BM");
+            assert_eq!(u32::from_le_bytes(bmp_v1[2..6].try_into().unwrap()), 58);
+            assert_eq!(u32::from_le_bytes(bmp_v1[10..14].try_into().unwrap()), 54);
+
+            // 1x1 32bpp BI_BITFIELDS BITMAPINFOHEADER (40 + 12 mask bytes) + 4 pixel bytes.
+            let mut dib_bf = vec![0_u8; 56];
+            dib_bf[0..4].copy_from_slice(&40_u32.to_le_bytes());
+            dib_bf[14..16].copy_from_slice(&32_u16.to_le_bytes());
+            dib_bf[16..20].copy_from_slice(&3_u32.to_le_bytes());
+            let bmp_bf = dib_to_bmp(&dib_bf).expect("valid BI_BITFIELDS DIB");
+            assert_eq!(u32::from_le_bytes(bmp_bf[10..14].try_into().unwrap()), 66);
+
+            // 1x1 32bpp BITMAPV5HEADER (124 bytes, masks inside header) + 4 pixel bytes.
+            let mut dib_v5 = vec![0_u8; 128];
+            dib_v5[0..4].copy_from_slice(&124_u32.to_le_bytes());
+            dib_v5[14..16].copy_from_slice(&32_u16.to_le_bytes());
+            dib_v5[16..20].copy_from_slice(&3_u32.to_le_bytes());
+            let bmp_v5 = dib_to_bmp(&dib_v5).expect("valid BITMAPV5HEADER DIB");
+            assert_eq!(u32::from_le_bytes(bmp_v5[2..6].try_into().unwrap()), 142);
+            assert_eq!(u32::from_le_bytes(bmp_v5[10..14].try_into().unwrap()), 138);
+
+            // Headerless CF_DIB buffer should be normalized to a valid BM-prefixed BMP or PNG.
+            let normalized = normalize_image_bytes(dib_v1, "bmp").unwrap().unwrap();
+            assert!(
+                normalized.extension == "png" || normalized.bytes.starts_with(b"BM"),
+                "expected PNG or BM-prefixed BMP, got ext={}",
+                normalized.extension
+            );
+        }
+
+        #[test]
+        fn html_local_file_uri_image_fallback_reads_temp_screenshot() {
+            let temp = tempfile::tempdir().unwrap();
+            let img_path = temp.path().join("wechat_screenshot.png");
+            fs::write(&img_path, SAMPLE_PNG).unwrap();
+            let file_url = url::Url::from_file_path(&img_path).unwrap().to_string();
+
+            let mock = MockClipboard {
+                formats: vec!["HTML Format".into()],
+                has_html: true,
+                html: Some(format!(
+                    r#"<html><body><img src="{file_url}"></body></html>"#
+                )),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn clipboard_path_trims_control_chars_and_handles_uppercase_file_scheme() {
+            #[cfg(windows)]
+            {
+                assert_eq!(
+                    clipboard_path("FILE:///C:/tmp/shot%201.png\r\n".into()),
+                    Some(PathBuf::from(r"C:\tmp\shot 1.png"))
+                );
+                assert_eq!(
+                    clipboard_path("C:\\tmp\\shot.png\0".into()),
+                    Some(PathBuf::from(r"C:\tmp\shot.png"))
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                assert_eq!(
+                    clipboard_path("FILE:///tmp/shot%201.png\r\n".into()),
+                    Some(PathBuf::from("/tmp/shot 1.png"))
+                );
+                assert_eq!(
+                    clipboard_path("/tmp/shot.png\0".into()),
+                    Some(PathBuf::from("/tmp/shot.png"))
+                );
+            }
+        }
+
+        #[test]
+        fn drain_newer_event_does_not_clobber_valid_event_with_capture_failed() {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let image_path = PathBuf::from("/tmp/clipit-image-test.png");
+            tx.send(LocalClipboardEvent::CaptureFailed {
+                item_kind: SyncItemKind::Image,
+                reason: "transient".into(),
+            })
+            .unwrap();
+
+            let kept = drain_newer_event(
+                LocalClipboardEvent::Image {
+                    path: image_path.clone(),
+                },
+                &mut rx,
+            );
+            assert!(matches!(
+                kept,
+                LocalClipboardEvent::Image { path } if path == image_path
+            ));
+        }
+
+        #[test]
+        fn retry_clipboard_write_recovers_from_transient_contention() {
+            let attempts = AtomicUsize::new(0);
+            let result = retry_clipboard_write(|| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    anyhow::bail!("clipboard busy");
+                }
+                Ok(())
+            });
+            assert!(result.is_ok());
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
         }
     }
 }

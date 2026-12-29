@@ -33,7 +33,14 @@ tao = { version = "0.35.3", default-features = false, features = ["x11", "dbus"]
 tray-icon = { version = "0.24.1", default-features = false, features = ["gtk", "libxdo"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+] }
 windows-core = "0.59"
 
 [profile.release]
