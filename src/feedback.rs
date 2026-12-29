@@ -14,6 +14,8 @@ pub const TRAY_EVENT_PORT_ENV: &str = "CLIP_IT_TRAY_EVENT_PORT";
 pub const TRAY_EVENT_TOKEN_ENV: &str = "CLIP_IT_TRAY_EVENT_TOKEN";
 
 const SYNC_ANIMATION_INTERVAL: Duration = Duration::from_millis(450);
+const CAPTURED_DISPLAY_DURATION: Duration = Duration::from_millis(1500);
+const SKIPPED_DISPLAY_DURATION: Duration = Duration::from_secs(3);
 const SUCCESS_DISPLAY_DURATION: Duration = Duration::from_millis(2500);
 const FAILURE_DISPLAY_DURATION: Duration = Duration::from_secs(5);
 const STALE_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,15 +33,18 @@ pub enum SyncDirection {
 #[serde(rename_all = "snake_case")]
 pub enum SyncItemKind {
     Text,
+    Image,
     Files,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SyncEventKind {
+    Captured,
     Started,
     Progress,
     Succeeded,
+    Skipped,
     Failed,
 }
 
@@ -113,6 +118,20 @@ impl FeedbackReporter {
         }
     }
 
+    pub fn captured(
+        &self,
+        direction: SyncDirection,
+        item_kind: SyncItemKind,
+        detail: impl Into<String>,
+    ) {
+        self.emit(SyncEvent {
+            direction,
+            item_kind,
+            kind: SyncEventKind::Captured,
+            detail: sanitize_detail(&detail.into()),
+        });
+    }
+
     pub fn started(
         &self,
         direction: SyncDirection,
@@ -151,6 +170,20 @@ impl FeedbackReporter {
             direction,
             item_kind,
             kind: SyncEventKind::Succeeded,
+            detail: sanitize_detail(&detail.into()),
+        });
+    }
+
+    pub fn skipped(
+        &self,
+        direction: SyncDirection,
+        item_kind: SyncItemKind,
+        detail: impl Into<String>,
+    ) {
+        self.emit(SyncEvent {
+            direction,
+            item_kind,
+            kind: SyncEventKind::Skipped,
             detail: sanitize_detail(&detail.into()),
         });
     }
@@ -226,8 +259,10 @@ fn parse_signed_event(bytes: &[u8], expected_token: &str) -> Option<SyncEvent> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedbackVisualState {
     Idle,
+    Captured { detail: String },
     Syncing { frame: u8, detail: String },
     Succeeded { detail: String },
+    Skipped { detail: String },
     Failed { detail: String },
 }
 
@@ -330,6 +365,13 @@ impl FeedbackStateMachine {
         let mut notification = None;
 
         match event.kind {
+            SyncEventKind::Captured => {
+                self.last_summary = Some(detail.clone());
+                if self.active_syncs == 0 && self.mode != SyncFeedbackMode::Off {
+                    self.visual = FeedbackVisualState::Captured { detail };
+                    self.next_deadline = Some(now + CAPTURED_DISPLAY_DURATION);
+                }
+            }
             SyncEventKind::Started => {
                 self.active_syncs = self.active_syncs.saturating_add(1);
                 self.stale_at = Some(now + STALE_SYNC_TIMEOUT);
@@ -369,6 +411,13 @@ impl FeedbackStateMachine {
                     }
                 }
                 notification = self.maybe_notification(false, event.direction, &detail, now);
+            }
+            SyncEventKind::Skipped => {
+                self.last_summary = Some(detail.clone());
+                if self.active_syncs == 0 && self.mode != SyncFeedbackMode::Off {
+                    self.visual = FeedbackVisualState::Skipped { detail };
+                    self.next_deadline = Some(now + SKIPPED_DISPLAY_DURATION);
+                }
             }
             SyncEventKind::Failed => {
                 self.active_syncs = self.active_syncs.saturating_sub(1);
@@ -420,7 +469,10 @@ impl FeedbackStateMachine {
                     self.next_deadline = Some(now + SYNC_ANIMATION_INTERVAL);
                 }
             }
-            FeedbackVisualState::Succeeded { .. } | FeedbackVisualState::Failed { .. } => {
+            FeedbackVisualState::Captured { .. }
+            | FeedbackVisualState::Succeeded { .. }
+            | FeedbackVisualState::Skipped { .. }
+            | FeedbackVisualState::Failed { .. } => {
                 self.visual = FeedbackVisualState::Idle;
                 self.next_deadline = None;
             }
@@ -443,8 +495,10 @@ impl FeedbackStateMachine {
                 Some(summary) => format!("ClipIt - {summary}"),
                 None => "ClipIt - 局域网文件传输".to_owned(),
             },
+            FeedbackVisualState::Captured { detail } => format!("ClipIt - {detail}"),
             FeedbackVisualState::Syncing { detail, .. } => format!("ClipIt - {detail}"),
             FeedbackVisualState::Succeeded { detail } => format!("ClipIt - {detail}"),
+            FeedbackVisualState::Skipped { detail } => format!("ClipIt - {detail}"),
             FeedbackVisualState::Failed { detail } => format!("ClipIt - {detail}"),
         }
     }
@@ -454,8 +508,16 @@ impl FeedbackStateMachine {
             return "同步反馈：已关闭".to_owned();
         }
         match &self.visual {
+            FeedbackVisualState::Captured { detail } => {
+                if detail.starts_with("已捕获") {
+                    detail.clone()
+                } else {
+                    format!("已捕获：{detail}")
+                }
+            }
             FeedbackVisualState::Syncing { detail, .. } => format!("同步中：{detail}"),
             FeedbackVisualState::Succeeded { detail } => format!("最近同步：{detail}"),
+            FeedbackVisualState::Skipped { detail } => format!("最近复制：{detail}"),
             FeedbackVisualState::Failed { detail } => format!("最近同步：{detail}"),
             FeedbackVisualState::Idle => match &self.last_summary {
                 Some(summary) => format!("最近同步：{summary}"),
@@ -522,9 +584,12 @@ pub fn render_tray_icon_rgba(state: &FeedbackVisualState) -> (Vec<u8>, u32, u32)
     };
 
     let amber = [255, 176, 0, 255];
+    let bright_amber = [255, 224, 102, 255];
     let dim_amber = [255, 176, 0, 150];
+    let captured_gold = [250, 204, 21, 255];
     let syncing_blue = [56, 189, 248, 255];
     let success_green = [16, 185, 129, 255];
+    let skipped_slate = [148, 163, 184, 235];
     let failure_red = [239, 68, 68, 255];
 
     // Draw `>`
@@ -537,8 +602,9 @@ pub fn render_tray_icon_rgba(state: &FeedbackVisualState) -> (Vec<u8>, u32, u32)
         }
     }
 
-    // Draw `▊` cursor block (gently dims on alternate syncing frame)
+    // Draw `▊` cursor block (brightens on capture, gently dims on alternate syncing frame)
     let cursor_color = match state {
+        FeedbackVisualState::Captured { .. } => bright_amber,
         FeedbackVisualState::Syncing { frame: 1, .. } => dim_amber,
         _ => amber,
     };
@@ -563,6 +629,16 @@ pub fn render_tray_icon_rgba(state: &FeedbackVisualState) -> (Vec<u8>, u32, u32)
 
     match state {
         FeedbackVisualState::Idle => {}
+        FeedbackVisualState::Captured { .. } => {
+            // Crisp diamond spark in top-right corner — immediately noticeable
+            // in both full-color trays and macOS monochrome template mode.
+            for dy in -4..=4_i32 {
+                let span = 4 - dy.abs();
+                for dx in -span..=span {
+                    paint(&mut rgba, 24 + dx, 6 + dy, captured_gold);
+                }
+            }
+        }
         FeedbackVisualState::Syncing { frame, .. } => {
             if *frame == 0 {
                 draw_disc(&mut rgba, 24, 6, 3, syncing_blue);
@@ -580,6 +656,17 @@ pub fn render_tray_icon_rgba(state: &FeedbackVisualState) -> (Vec<u8>, u32, u32)
         }
         FeedbackVisualState::Succeeded { .. } => {
             draw_disc(&mut rgba, 24, 6, 4, success_green);
+        }
+        FeedbackVisualState::Skipped { .. } => {
+            // Subtle hollow square badge so skipped/no-peer copies are distinct from errors and syncs.
+            for x in 21..=27 {
+                paint(&mut rgba, x, 3, skipped_slate);
+                paint(&mut rgba, x, 9, skipped_slate);
+            }
+            for y in 4..=8 {
+                paint(&mut rgba, 21, y, skipped_slate);
+                paint(&mut rgba, 27, y, skipped_slate);
+            }
         }
         FeedbackVisualState::Failed { .. } => {
             // Distinct vertical bar + dot exclamation badge for failures
@@ -902,8 +989,86 @@ mod tests {
     }
 
     #[test]
+    fn captured_and_skipped_events_provide_subtle_feedback_without_spamming_notifications() {
+        for mode in [SyncFeedbackMode::Subtle, SyncFeedbackMode::Notify] {
+            let mut machine = FeedbackStateMachine::new(mode);
+            let t0 = Instant::now();
+
+            let tr = machine.apply_event(
+                SyncEvent {
+                    direction: SyncDirection::Outgoing,
+                    item_kind: SyncItemKind::Image,
+                    kind: SyncEventKind::Captured,
+                    detail: "已捕获图片，准备同步…".into(),
+                },
+                t0,
+            );
+            assert!(tr.icon_changed);
+            assert!(tr.tooltip_changed);
+            assert!(tr.menu_changed);
+            assert!(tr.notification.is_none());
+            assert_eq!(
+                machine.visual_state(),
+                &FeedbackVisualState::Captured {
+                    detail: "已捕获图片，准备同步…".into()
+                }
+            );
+            assert_eq!(machine.menu_status_text(), "已捕获图片，准备同步…");
+
+            // Auto-reverts cleanly to Idle if nothing supersedes it
+            let tr = machine.tick(t0 + CAPTURED_DISPLAY_DURATION);
+            assert!(tr.icon_changed);
+            assert_eq!(machine.visual_state(), &FeedbackVisualState::Idle);
+            assert!(machine.next_deadline().is_none());
+
+            // Skipped event (e.g. no online peers) updates icon/tooltip/menu without intrusive toast
+            let t1 = t0 + Duration::from_secs(2);
+            let tr = machine.apply_event(
+                SyncEvent {
+                    direction: SyncDirection::Outgoing,
+                    item_kind: SyncItemKind::Text,
+                    kind: SyncEventKind::Skipped,
+                    detail: "已捕获文本，暂无在线同步设备".into(),
+                },
+                t1,
+            );
+            assert!(tr.icon_changed);
+            assert!(tr.notification.is_none());
+            assert_eq!(
+                machine.visual_state(),
+                &FeedbackVisualState::Skipped {
+                    detail: "已捕获文本，暂无在线同步设备".into()
+                }
+            );
+            assert_eq!(
+                machine.menu_status_text(),
+                "最近复制：已捕获文本，暂无在线同步设备"
+            );
+
+            let tr = machine.tick(t1 + SKIPPED_DISPLAY_DURATION);
+            assert!(tr.icon_changed);
+            assert_eq!(machine.visual_state(), &FeedbackVisualState::Idle);
+        }
+
+        // Off mode stays completely silent for Captured and Skipped too
+        let mut off = FeedbackStateMachine::new(SyncFeedbackMode::Off);
+        let t0 = Instant::now();
+        let tr = off.apply_event(sample_event(SyncEventKind::Captured, "已捕获文本"), t0);
+        assert!(!tr.icon_changed);
+        assert!(tr.notification.is_none());
+        assert_eq!(off.visual_state(), &FeedbackVisualState::Idle);
+        let tr = off.apply_event(sample_event(SyncEventKind::Skipped, "暂无在线设备"), t0);
+        assert!(!tr.icon_changed);
+        assert!(tr.notification.is_none());
+        assert_eq!(off.visual_state(), &FeedbackVisualState::Idle);
+    }
+
+    #[test]
     fn renders_distinct_valid_rgba_icons_for_all_states() {
         let idle = render_tray_icon_rgba(&FeedbackVisualState::Idle);
+        let captured = render_tray_icon_rgba(&FeedbackVisualState::Captured {
+            detail: "captured".into(),
+        });
         let sync0 = render_tray_icon_rgba(&FeedbackVisualState::Syncing {
             frame: 0,
             detail: "sync".into(),
@@ -915,18 +1080,25 @@ mod tests {
         let ok = render_tray_icon_rgba(&FeedbackVisualState::Succeeded {
             detail: "ok".into(),
         });
+        let skipped = render_tray_icon_rgba(&FeedbackVisualState::Skipped {
+            detail: "skipped".into(),
+        });
         let err = render_tray_icon_rgba(&FeedbackVisualState::Failed {
             detail: "err".into(),
         });
 
-        for (rgba, w, h) in [&idle, &sync0, &sync1, &ok, &err] {
+        let all = [&idle, &captured, &sync0, &sync1, &ok, &skipped, &err];
+        for (rgba, w, h) in all {
             assert_eq!((*w, *h), (32, 32));
             assert_eq!(rgba.len(), 32 * 32 * 4);
         }
-        assert_ne!(idle.0, sync0.0);
-        assert_ne!(sync0.0, sync1.0);
-        assert_ne!(idle.0, ok.0);
-        assert_ne!(idle.0, err.0);
-        assert_ne!(ok.0, err.0);
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(
+                    all[i].0, all[j].0,
+                    "states {i} and {j} must render distinctly"
+                );
+            }
+        }
     }
 }

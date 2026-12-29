@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -6,19 +6,31 @@ use anyhow::bail;
 
 use crate::{config::AppConfig, feedback::FeedbackReporter};
 
+const STAGED_IMAGE_PREFIX: &str = "clipit-image-";
+
+pub fn is_staged_clipboard_image(paths: &[PathBuf]) -> bool {
+    paths.len() == 1
+        && paths[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(STAGED_IMAGE_PREFIX))
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod desktop {
     use std::{
         collections::{HashSet, VecDeque},
-        path::PathBuf,
+        fs,
+        path::{Path, PathBuf},
         sync::{Arc, Mutex},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime},
     };
 
     use anyhow::{Context, Result};
+    use base64::Engine as _;
     use clipboard_rs::{
         Clipboard, ClipboardContext, ClipboardHandler, ClipboardWatcher, ClipboardWatcherContext,
-        ContentFormat,
+        ContentFormat, RustImageData, common::RustImage,
     };
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -27,11 +39,11 @@ mod desktop {
         config::AppConfig,
         discovery::{Discovery, PairedPeerEvent},
         feedback::{FeedbackReporter, SyncDirection, SyncItemKind},
-        protocol::TransferIntent,
+        protocol::{MAX_CLIPBOARD_TEXT_BYTES, TransferIntent},
         transfer::{backoff_delay, send_clipboard_text, send_paths_with_intent},
     };
 
-    use super::ClipboardBridge;
+    use super::{ClipboardBridge, STAGED_IMAGE_PREFIX};
 
     const DUPLICATE_WINDOW: Duration = Duration::from_millis(800);
     const REMOTE_SUPPRESSION_WINDOW: Duration = Duration::from_secs(5);
@@ -40,6 +52,12 @@ mod desktop {
     const SYNC_RETRY_MAX: Duration = Duration::from_secs(16);
     const SYNC_RETRY_TTL: Duration = Duration::from_secs(30);
     const SYNC_MAX_ATTEMPTS: u32 = 5;
+    const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    const STAGED_IMAGE_RETENTION: Duration = Duration::from_secs(10 * 60);
+    const CAPTURE_RETRY_ATTEMPTS: usize = 3;
+    const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(80);
+
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
     struct PendingSync {
         event: LocalClipboardEvent,
@@ -89,8 +107,92 @@ mod desktop {
 
     #[derive(Clone, Debug)]
     enum LocalClipboardEvent {
-        Text { event_id: Uuid, text: String },
-        Files { paths: Vec<PathBuf> },
+        Text {
+            event_id: Uuid,
+            text: String,
+        },
+        Image {
+            path: PathBuf,
+        },
+        Files {
+            paths: Vec<PathBuf>,
+        },
+        CaptureFailed {
+            item_kind: SyncItemKind,
+            reason: String,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CapturedImage {
+        bytes: Vec<u8>,
+        extension: &'static str,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum CapturedPayload {
+        Files(Vec<PathBuf>),
+        Image(CapturedImage),
+        Text(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum CaptureReadResult {
+        Captured(CapturedPayload),
+        Empty,
+        TransientFailure {
+            advertised_image: bool,
+        },
+        Error {
+            item_kind: SyncItemKind,
+            reason: String,
+        },
+    }
+
+    trait ClipboardReader {
+        fn available_formats(&self) -> Vec<String>;
+        fn has(&self, format: ContentFormat) -> bool;
+        fn get_files(&self) -> Option<Vec<String>>;
+        fn get_text(&self) -> Option<String>;
+        fn get_html(&self) -> Option<String>;
+        fn get_image_png(&self) -> Option<Vec<u8>>;
+        fn get_buffer(&self, format: &str) -> Option<Vec<u8>>;
+    }
+
+    impl ClipboardReader for ClipboardContext {
+        fn available_formats(&self) -> Vec<String> {
+            Clipboard::available_formats(self).unwrap_or_default()
+        }
+
+        fn has(&self, format: ContentFormat) -> bool {
+            Clipboard::has(self, format)
+        }
+
+        fn get_files(&self) -> Option<Vec<String>> {
+            Clipboard::get_files(self).ok()
+        }
+
+        fn get_text(&self) -> Option<String> {
+            Clipboard::get_text(self).ok()
+        }
+
+        fn get_html(&self) -> Option<String> {
+            Clipboard::get_html(self).ok()
+        }
+
+        fn get_image_png(&self) -> Option<Vec<u8>> {
+            let image = Clipboard::get_image(self).ok()?;
+            if image.is_empty() {
+                return None;
+            }
+            let png = image.to_png().ok()?;
+            let bytes = png.get_bytes();
+            (!bytes.is_empty()).then(|| bytes.to_vec())
+        }
+
+        fn get_buffer(&self, format: &str) -> Option<Vec<u8>> {
+            Clipboard::get_buffer(self, format).ok()
+        }
     }
 
     struct Handler {
@@ -101,38 +203,480 @@ mod desktop {
 
     impl ClipboardHandler for Handler {
         fn on_clipboard_change(&mut self) {
-            if self.context.has(ContentFormat::Files) {
-                let paths = self
-                    .context
-                    .get_files()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(clipboard_path)
-                    .filter(|path| path.exists())
-                    .collect::<Vec<_>>();
-                if paths.is_empty() {
-                    return;
+            match capture_with_retries(&self.context, CAPTURE_RETRY_DELAY) {
+                CaptureReadResult::Captured(CapturedPayload::Files(paths)) => {
+                    let fingerprint = files_fingerprint(&paths);
+                    if should_skip(&self.state, fingerprint) {
+                        return;
+                    }
+                    let _ = self.sender.send(LocalClipboardEvent::Files { paths });
                 }
-                let fingerprint = files_fingerprint(&paths);
-                if should_skip(&self.state, fingerprint) {
-                    return;
+                CaptureReadResult::Captured(CapturedPayload::Image(image)) => {
+                    let fingerprint = image_fingerprint(&image.bytes);
+                    if should_skip(&self.state, fingerprint) {
+                        return;
+                    }
+                    match stage_clipboard_image(&image) {
+                        Ok(path) => {
+                            let _ = self.sender.send(LocalClipboardEvent::Image { path });
+                        }
+                        Err(error) => {
+                            eprintln!("缓存剪贴板图片失败: {error:#}");
+                            let _ = self.sender.send(LocalClipboardEvent::CaptureFailed {
+                                item_kind: SyncItemKind::Image,
+                                reason: "捕获图片失败：写入临时文件出错".into(),
+                            });
+                        }
+                    }
                 }
-                let _ = self.sender.send(LocalClipboardEvent::Files { paths });
-                return;
+                CaptureReadResult::Captured(CapturedPayload::Text(text)) => {
+                    let fingerprint = text_fingerprint(&text);
+                    if should_skip(&self.state, fingerprint) {
+                        return;
+                    }
+                    let _ = self.sender.send(LocalClipboardEvent::Text {
+                        event_id: Uuid::new_v4(),
+                        text,
+                    });
+                }
+                CaptureReadResult::Error { item_kind, reason } => {
+                    let _ = self
+                        .sender
+                        .send(LocalClipboardEvent::CaptureFailed { item_kind, reason });
+                }
+                CaptureReadResult::Empty | CaptureReadResult::TransientFailure { .. } => {}
             }
+        }
+    }
 
-            if self.context.has(ContentFormat::Text)
-                && let Ok(text) = self.context.get_text()
-                && !text.is_empty()
-            {
-                let fingerprint = text_fingerprint(&text);
-                if should_skip(&self.state, fingerprint) {
-                    return;
+    fn capture_with_retries(
+        reader: &dyn ClipboardReader,
+        retry_delay: Duration,
+    ) -> CaptureReadResult {
+        for attempt in 0..CAPTURE_RETRY_ATTEMPTS {
+            match capture_from_reader(reader) {
+                CaptureReadResult::TransientFailure { advertised_image } => {
+                    if attempt + 1 < CAPTURE_RETRY_ATTEMPTS {
+                        if !retry_delay.is_zero() {
+                            std::thread::sleep(retry_delay);
+                        }
+                        continue;
+                    }
+                    if advertised_image {
+                        return CaptureReadResult::Error {
+                            item_kind: SyncItemKind::Image,
+                            reason: "捕获图片失败：未能读取剪贴板图像数据".into(),
+                        };
+                    }
+                    return CaptureReadResult::Empty;
                 }
-                let _ = self.sender.send(LocalClipboardEvent::Text {
-                    event_id: Uuid::new_v4(),
-                    text,
-                });
+                other => return other,
+            }
+        }
+        CaptureReadResult::Empty
+    }
+
+    fn capture_from_reader(reader: &dyn ClipboardReader) -> CaptureReadResult {
+        // 1. Existing local files always take precedence (e.g. Finder/Explorer/Nautilus
+        //    also attach icon thumbnails or filename text alongside file lists).
+        //    If `Files` yields no existing local paths (e.g. browser `text/uri-list`
+        //    containing an https:// URL), fall through instead of dropping the copy.
+        if reader.has(ContentFormat::Files) {
+            let paths = reader
+                .get_files()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(clipboard_path)
+                .filter(|path| path.exists())
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                return CaptureReadResult::Captured(CapturedPayload::Files(paths));
+            }
+        }
+
+        let formats = reader.available_formats();
+        let has_native_image = reader.has(ContentFormat::Image) || has_image_format(&formats);
+        let has_rtf = reader.has(ContentFormat::Rtf);
+        let has_text = reader.has(ContentFormat::Text);
+        let plain_text = if has_text {
+            reader.get_text().filter(|text| !text.is_empty())
+        } else {
+            None
+        };
+        let html = if reader.has(ContentFormat::Html) {
+            reader.get_html().filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+
+        // 2. Native images (Chrome/Safari/Firefox/Edge "Copy Image", screenshots, etc.)
+        //    take precedence over companion HTML/URL/alt-text, while preserving rich
+        //    text/spreadsheet copies (e.g. Excel/Word with RTF + text + preview bitmap).
+        if has_native_image
+            && should_prefer_image_over_text(plain_text.as_deref(), html.as_deref(), has_rtf)
+        {
+            match extract_native_image(reader, &formats) {
+                Ok(Some(image)) => {
+                    return CaptureReadResult::Captured(CapturedPayload::Image(image));
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    return CaptureReadResult::Error {
+                        item_kind: SyncItemKind::Image,
+                        reason,
+                    };
+                }
+            }
+            if let Some(html_str) = html.as_deref() {
+                match extract_data_uri_image(html_str) {
+                    Ok(Some(image)) => {
+                        return CaptureReadResult::Captured(CapturedPayload::Image(image));
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        return CaptureReadResult::Error {
+                            item_kind: SyncItemKind::Image,
+                            reason,
+                        };
+                    }
+                }
+            }
+            return CaptureReadResult::TransientFailure {
+                advertised_image: true,
+            };
+        }
+
+        // 3. HTML-only embedded data:image/... URI fallback (e.g. web apps copying
+        //    `<img src="data:image/png;base64,...">` without writing a native bitmap).
+        if let Some(html_str) = html.as_deref()
+            && plain_text
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty() || is_data_image_uri(t.trim()))
+        {
+            match extract_data_uri_image(html_str) {
+                Ok(Some(image)) => {
+                    return CaptureReadResult::Captured(CapturedPayload::Image(image));
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    return CaptureReadResult::Error {
+                        item_kind: SyncItemKind::Image,
+                        reason,
+                    };
+                }
+            }
+        }
+
+        // 4. Plain text.
+        if let Some(text) = plain_text {
+            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                return CaptureReadResult::Error {
+                    item_kind: SyncItemKind::Text,
+                    reason: "文本超过 1 MiB 同步限制".into(),
+                };
+            }
+            return CaptureReadResult::Captured(CapturedPayload::Text(text));
+        }
+
+        if has_text {
+            return CaptureReadResult::TransientFailure {
+                advertised_image: false,
+            };
+        }
+
+        CaptureReadResult::Empty
+    }
+
+    fn should_prefer_image_over_text(
+        plain_text: Option<&str>,
+        html: Option<&str>,
+        has_rtf: bool,
+    ) -> bool {
+        let Some(text) = plain_text else {
+            return true;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || is_url_or_image_filename(trimmed) {
+            return true;
+        }
+        if !has_rtf && html.is_some_and(html_looks_image_only) {
+            return true;
+        }
+        false
+    }
+
+    fn is_data_image_uri(value: &str) -> bool {
+        value.len() >= 11 && value[..11].eq_ignore_ascii_case("data:image/")
+    }
+
+    fn is_url_or_image_filename(value: &str) -> bool {
+        if value.contains('\n') || value.contains('\r') {
+            return false;
+        }
+        let lower = value.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:image/")
+            || lower.starts_with("blob:")
+            || lower.starts_with("file://")
+        {
+            return true;
+        }
+        !value.contains(' ')
+            && matches!(
+                Path::new(&lower).extension().and_then(|ext| ext.to_str()),
+                Some(
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "gif"
+                        | "bmp"
+                        | "tif"
+                        | "tiff"
+                        | "svg"
+                        | "avif"
+                        | "heic"
+                )
+            )
+    }
+
+    fn html_looks_image_only(html: &str) -> bool {
+        let lower = html.to_ascii_lowercase();
+        let body = if let Some(start_marker) = lower.find("<!--startfragment-->") {
+            let start = start_marker + "<!--startfragment-->".len();
+            match lower[start..].find("<!--endfragment-->") {
+                Some(end_rel) => &html[start..start + end_rel],
+                None => &html[start..],
+            }
+        } else if let Some(first_tag) = html.find('<') {
+            &html[first_tag..]
+        } else {
+            return false;
+        };
+        if !body.to_ascii_lowercase().contains("<img") {
+            return false;
+        }
+        let mut visible = String::new();
+        let mut in_tag = false;
+        for ch in body.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => visible.push(ch),
+                _ => {}
+            }
+        }
+        visible.trim().is_empty()
+    }
+
+    fn image_format_rank_and_ext(format: &str) -> Option<(u8, &'static str)> {
+        let normalized = format
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "image/png" | "png" | "public.png" => Some((0, "png")),
+            "image/jpeg" | "image/jpg" | "jfif" | "public.jpeg" => Some((1, "jpg")),
+            "image/webp" | "org.webmproject.webp" => Some((2, "webp")),
+            "image/gif" | "gif" | "com.compuserve.gif" => Some((3, "gif")),
+            "image/bmp" | "image/x-ms-bmp" | "com.microsoft.bmp" => Some((4, "bmp")),
+            "image/tiff" | "public.tiff" => Some((5, "tiff")),
+            "image/svg+xml" => Some((6, "svg")),
+            "image/avif" | "public.avif" => Some((7, "avif")),
+            "image/heic" | "public.heic" => Some((8, "heic")),
+            "cf_dib" | "cf_dibv5" | "deviceindependentbitmap" | "deviceindependentbitmapv5" => {
+                Some((9, "bmp"))
+            }
+            _ => None,
+        }
+    }
+
+    fn has_image_format(formats: &[String]) -> bool {
+        formats
+            .iter()
+            .any(|fmt| image_format_rank_and_ext(fmt).is_some())
+    }
+
+    fn prioritized_image_formats(formats: &[String]) -> Vec<(&str, &'static str)> {
+        let mut ranked: Vec<(u8, &str, &'static str)> = formats
+            .iter()
+            .filter_map(|fmt| {
+                image_format_rank_and_ext(fmt).map(|(rank, ext)| (rank, fmt.as_str(), ext))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, _, _)| *rank);
+        ranked.into_iter().map(|(_, fmt, ext)| (fmt, ext)).collect()
+    }
+
+    fn extract_native_image(
+        reader: &dyn ClipboardReader,
+        formats: &[String],
+    ) -> std::result::Result<Option<CapturedImage>, String> {
+        if let Some(png_bytes) = reader.get_image_png()
+            && !png_bytes.is_empty()
+        {
+            if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err("图片超过 32 MiB 同步限制".into());
+            }
+            return Ok(Some(CapturedImage {
+                bytes: png_bytes,
+                extension: "png",
+            }));
+        }
+
+        for (format_name, default_ext) in prioritized_image_formats(formats) {
+            let Some(raw) = reader.get_buffer(format_name) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err("图片超过 32 MiB 同步限制".into());
+            }
+            if let Some(image) = normalize_image_bytes(raw, default_ext)? {
+                return Ok(Some(image));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn normalize_image_bytes(
+        raw: Vec<u8>,
+        default_ext: &'static str,
+    ) -> std::result::Result<Option<CapturedImage>, String> {
+        if raw.starts_with(PNG_SIGNATURE) {
+            return Ok(Some(CapturedImage {
+                bytes: raw,
+                extension: "png",
+            }));
+        }
+        if let Ok(decoded) = RustImageData::from_bytes(&raw)
+            && !decoded.is_empty()
+            && let Ok(png) = decoded.to_png()
+        {
+            let bytes = png.get_bytes().to_vec();
+            if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err("图片超过 32 MiB 同步限制".into());
+            }
+            if !bytes.is_empty() {
+                return Ok(Some(CapturedImage {
+                    bytes,
+                    extension: "png",
+                }));
+            }
+        }
+        if is_recognized_encoded_image(&raw, default_ext) {
+            return Ok(Some(CapturedImage {
+                bytes: raw,
+                extension: default_ext,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn is_recognized_encoded_image(bytes: &[u8], ext: &str) -> bool {
+        match ext {
+            "png" => bytes.starts_with(PNG_SIGNATURE),
+            "jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+            "bmp" => bytes.starts_with(b"BM"),
+            "tiff" => bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
+            "svg" => std::str::from_utf8(bytes)
+                .ok()
+                .is_some_and(|text| text.to_ascii_lowercase().contains("<svg")),
+            "avif" | "heic" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+            _ => false,
+        }
+    }
+
+    fn extract_data_uri_image(html: &str) -> std::result::Result<Option<CapturedImage>, String> {
+        let lower = html.to_ascii_lowercase();
+        let Some(start) = lower.find("data:image/") else {
+            return Ok(None);
+        };
+        let rest = &html[start..];
+        let uri_end = rest
+            .find(['"', '\'', '>', ' ', '\t', '\r', '\n'])
+            .unwrap_or(rest.len());
+        let uri = &rest[..uri_end];
+        let Some((header, payload)) = uri.split_once(',') else {
+            return Ok(None);
+        };
+        let header_lower = header.to_ascii_lowercase();
+        if !header_lower.ends_with(";base64") {
+            return Ok(None);
+        }
+        let mime = header_lower
+            .strip_prefix("data:")
+            .and_then(|s| s.strip_suffix(";base64"))
+            .unwrap_or_default();
+        let Some((_, default_ext)) = image_format_rank_and_ext(mime) else {
+            return Ok(None);
+        };
+        let cleaned: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        if cleaned.len() > MAX_CLIPBOARD_IMAGE_BYTES / 3 * 4 + 4 {
+            return Err("图片超过 32 MiB 同步限制".into());
+        }
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&cleaned) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if raw.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            return Err("图片超过 32 MiB 同步限制".into());
+        }
+        normalize_image_bytes(raw, default_ext)
+    }
+
+    fn stage_clipboard_image(image: &CapturedImage) -> Result<PathBuf> {
+        let dir = std::env::temp_dir().join("clip-it-clipboard");
+        fs::create_dir_all(&dir).context("创建剪贴板图片缓存目录失败")?;
+        prune_staged_images(&dir);
+        let filename = format!(
+            "{STAGED_IMAGE_PREFIX}{}.{}",
+            Uuid::new_v4().simple(),
+            image.extension
+        );
+        let path = dir.join(filename);
+        fs::write(&path, &image.bytes).context("写入剪贴板临时图片失败")?;
+        Ok(path)
+    }
+
+    fn prune_staged_images(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let now = SystemTime::now();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_staged = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(STAGED_IMAGE_PREFIX));
+            if !is_staged {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > STAGED_IMAGE_RETENTION)
+            {
+                let _ = fs::remove_file(path);
             }
         }
     }
@@ -265,24 +809,47 @@ mod desktop {
                 }
             };
             config = refreshed;
-            if !config.settings.clipboard_sync || paired_ids.is_empty() {
+            if !config.settings.clipboard_sync {
                 pending = None;
                 continue;
             }
             let Some(current) = pending.as_mut() else {
                 continue;
             };
-            if paired_ids.iter().all(|id| current.delivered.contains(id)) {
+            if let LocalClipboardEvent::CaptureFailed { item_kind, reason } = &current.event {
+                feedback.failed(SyncDirection::Outgoing, *item_kind, reason.clone());
                 pending = None;
                 continue;
             }
 
             let (item_kind, item_label) = match &current.event {
                 LocalClipboardEvent::Text { .. } => (SyncItemKind::Text, "文本".to_owned()),
+                LocalClipboardEvent::Image { .. } => (SyncItemKind::Image, "图片".to_owned()),
                 LocalClipboardEvent::Files { paths } => {
                     (SyncItemKind::Files, format!("{} 个文件", paths.len()))
                 }
+                LocalClipboardEvent::CaptureFailed { .. } => unreachable!(),
             };
+            if paired_ids.is_empty() {
+                feedback.skipped(
+                    SyncDirection::Outgoing,
+                    item_kind,
+                    format!("已捕获{item_label}，暂无已配对设备"),
+                );
+                pending = None;
+                continue;
+            }
+            if paired_ids.iter().all(|id| current.delivered.contains(id)) {
+                pending = None;
+                continue;
+            }
+            if current.attempt == 0 {
+                feedback.captured(
+                    SyncDirection::Outgoing,
+                    item_kind,
+                    format!("已捕获{item_label}，准备同步…"),
+                );
+            }
             let fallback_duration = match last_udp_fallback {
                 Some(at) if at.elapsed() < UDP_FALLBACK_COOLDOWN => Duration::ZERO,
                 _ => Duration::from_millis(1400),
@@ -346,6 +913,16 @@ mod desktop {
                                             send_clipboard_text(peer.addr, &text, event_id, &identity)
                                                 .await
                                         }
+                                        LocalClipboardEvent::Image { path } => {
+                                            send_paths_with_intent(
+                                                peer.addr,
+                                                &[path],
+                                                &identity,
+                                                TransferIntent::Clipboard,
+                                            )
+                                            .await
+                                            .map(|_| ())
+                                        }
                                         LocalClipboardEvent::Files { paths } => {
                                             send_paths_with_intent(
                                                 peer.addr,
@@ -356,6 +933,7 @@ mod desktop {
                                             .await
                                             .map(|_| ())
                                         }
+                                        LocalClipboardEvent::CaptureFailed { .. } => Ok(()),
                                     };
                                     (peer_id, peer_name, result)
                                 });
@@ -465,6 +1043,13 @@ mod desktop {
                 continue;
             }
             if !current.schedule_next(&paired_ids, Instant::now()) {
+                if !any_send_started && current.delivered.is_empty() {
+                    feedback.skipped(
+                        SyncDirection::Outgoing,
+                        item_kind,
+                        format!("已捕获{item_label}，暂无在线同步设备"),
+                    );
+                }
                 pending = None;
             }
         }
@@ -527,6 +1112,24 @@ mod desktop {
             .map_err(|error| anyhow::anyhow!("写入远端文件剪贴板失败: {error}"))
     }
 
+    pub(super) fn apply_image_file(bridge: &ClipboardBridge, path: &Path) -> Result<()> {
+        let bytes = fs::read(path).context("读取接收的剪贴板图片失败")?;
+        mark_remote(&bridge.state, image_fingerprint(&bytes));
+        mark_remote(&bridge.state, files_fingerprint(&[path.to_path_buf()]));
+        if let Ok(image) = RustImageData::from_bytes(&bytes)
+            && !image.is_empty()
+        {
+            if let Ok(png) = image.to_png() {
+                mark_remote(&bridge.state, image_fingerprint(png.get_bytes()));
+            }
+            return ClipboardContext::new()
+                .map_err(|error| anyhow::anyhow!("打开系统剪贴板失败: {error}"))?
+                .set_image(image)
+                .map_err(|error| anyhow::anyhow!("写入远端图片剪贴板失败: {error}"));
+        }
+        apply_files(bridge, &[path.to_path_buf()])
+    }
+
     fn should_skip(state: &Arc<Mutex<ClipboardState>>, fingerprint: [u8; 32]) -> bool {
         let Ok(mut state) = state.lock() else {
             return true;
@@ -572,11 +1175,8 @@ mod desktop {
     }
 
     fn clipboard_path(value: String) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            if value.starts_with("file://") {
-                return url::Url::parse(&value).ok()?.to_file_path().ok();
-            }
+        if value.starts_with("file://") {
+            return url::Url::parse(&value).ok()?.to_file_path().ok();
         }
         Some(PathBuf::from(value))
     }
@@ -585,6 +1185,13 @@ mod desktop {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"text\0");
         hasher.update(text.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    fn image_fingerprint(bytes: &[u8]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"image\0");
+        hasher.update(bytes);
         *hasher.finalize().as_bytes()
     }
 
@@ -600,7 +1207,80 @@ mod desktop {
 
     #[cfg(test)]
     mod tests {
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use super::super::is_staged_clipboard_image;
         use super::*;
+
+        // Minimal valid 1x1 red PNG image.
+        const SAMPLE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        #[derive(Default)]
+        struct MockClipboard {
+            formats: Vec<String>,
+            has_files: bool,
+            has_image: bool,
+            has_text: bool,
+            has_html: bool,
+            has_rtf: bool,
+            files: Option<Vec<String>>,
+            text: Option<String>,
+            html: Option<String>,
+            image_png: Option<Vec<u8>>,
+            buffers: HashMap<String, Vec<u8>>,
+            image_delay_reads: AtomicUsize,
+        }
+
+        impl ClipboardReader for MockClipboard {
+            fn available_formats(&self) -> Vec<String> {
+                self.formats.clone()
+            }
+
+            fn has(&self, format: ContentFormat) -> bool {
+                match format {
+                    ContentFormat::Files => self.has_files,
+                    ContentFormat::Image => self.has_image,
+                    ContentFormat::Text => self.has_text,
+                    ContentFormat::Html => self.has_html,
+                    ContentFormat::Rtf => self.has_rtf,
+                    ContentFormat::Other(name) => self.buffers.contains_key(&name),
+                }
+            }
+
+            fn get_files(&self) -> Option<Vec<String>> {
+                self.files.clone()
+            }
+
+            fn get_text(&self) -> Option<String> {
+                self.text.clone()
+            }
+
+            fn get_html(&self) -> Option<String> {
+                self.html.clone()
+            }
+
+            fn get_image_png(&self) -> Option<Vec<u8>> {
+                let remaining = self.image_delay_reads.load(Ordering::SeqCst);
+                if remaining > 0 {
+                    self.image_delay_reads.fetch_sub(1, Ordering::SeqCst);
+                    return None;
+                }
+                self.image_png.clone()
+            }
+
+            fn get_buffer(&self, format: &str) -> Option<Vec<u8>> {
+                self.buffers.get(format).cloned()
+            }
+        }
 
         #[test]
         fn fingerprints_include_clipboard_kind_and_content() {
@@ -609,30 +1289,365 @@ mod desktop {
                 text_fingerprint("/tmp/a"),
                 files_fingerprint(&[PathBuf::from("/tmp/a")])
             );
+            assert_ne!(text_fingerprint("a"), image_fingerprint(b"a"));
         }
 
         #[test]
         fn suppresses_multiple_remote_echoes() {
             let state = Arc::new(Mutex::new(ClipboardState::default()));
             let first = text_fingerprint("first remote value");
-            let second = text_fingerprint("second remote value");
+            let second = image_fingerprint(SAMPLE_PNG);
             mark_remote(&state, first);
             mark_remote(&state, second);
             assert!(should_skip(&state, first));
             assert!(should_skip(&state, second));
         }
 
-        #[cfg(target_os = "linux")]
         #[test]
-        fn converts_file_uris_from_linux_clipboards() {
+        fn converts_file_uris_across_platforms() {
+            #[cfg(windows)]
+            {
+                assert_eq!(
+                    clipboard_path("file:///C:/tmp/a%20b.txt".into()),
+                    Some(PathBuf::from(r"C:\tmp\a b.txt"))
+                );
+                assert_eq!(
+                    clipboard_path(r"C:\tmp\plain.txt".into()),
+                    Some(PathBuf::from(r"C:\tmp\plain.txt"))
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                assert_eq!(
+                    clipboard_path("file:///tmp/a%20b.txt".into()),
+                    Some(PathBuf::from("/tmp/a b.txt"))
+                );
+                assert_eq!(
+                    clipboard_path("/tmp/plain.txt".into()),
+                    Some(PathBuf::from("/tmp/plain.txt"))
+                );
+            }
+        }
+
+        #[test]
+        fn chrome_and_edge_copy_image_with_html_and_png_captures_image() {
+            let mock = MockClipboard {
+                formats: vec!["text/html".into(), "image/png".into()],
+                has_image: true,
+                has_html: true,
+                html: Some(r#"<img src="https://example.com/cat.png" alt="cat">"#.into()),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
             assert_eq!(
-                clipboard_path("file:///tmp/a%20b.txt".into()),
-                Some(PathBuf::from("/tmp/a b.txt"))
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
             );
+        }
+
+        #[test]
+        fn safari_copy_image_with_url_text_and_tiff_prefers_image_over_url() {
+            let mock = MockClipboard {
+                formats: vec![
+                    "public.tiff".into(),
+                    "public.utf8-plain-text".into(),
+                    "public.html".into(),
+                ],
+                has_image: true,
+                has_text: true,
+                has_html: true,
+                text: Some("https://cdn.example.com/photo.jpg".into()),
+                html: Some(r#"<img src="https://cdn.example.com/photo.jpg">"#.into()),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
             assert_eq!(
-                clipboard_path("/tmp/plain.txt".into()),
-                Some(PathBuf::from("/tmp/plain.txt"))
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
             );
+        }
+
+        #[test]
+        fn browser_copy_image_with_alt_text_and_image_only_html_prefers_image() {
+            let mock = MockClipboard {
+                formats: vec!["text/plain".into(), "text/html".into(), "image/png".into()],
+                has_image: true,
+                has_text: true,
+                has_html: true,
+                text: Some("A sunset over mountains".into()),
+                html: Some(
+                    r#"<html><body><img src="https://example.com/sunset.jpg" alt="A sunset over mountains"></body></html>"#
+                        .into(),
+                ),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn excel_or_word_copy_with_rtf_text_and_preview_bitmap_preserves_text() {
+            let mock = MockClipboard {
+                formats: vec![
+                    "CF_UNICODETEXT".into(),
+                    "Rich Text Format".into(),
+                    "HTML Format".into(),
+                    "CF_DIB".into(),
+                ],
+                has_image: true,
+                has_text: true,
+                has_html: true,
+                has_rtf: true,
+                text: Some("Item\tCount\nApples\t12".into()),
+                html: Some("<table><tr><td>Item</td><td>Count</td></tr></table>".into()),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Text(
+                    "Item\tCount\nApples\t12".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn finder_file_copy_with_icon_thumbnail_prefers_existing_files() {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let path = temp.path().to_path_buf();
+            let mock = MockClipboard {
+                formats: vec!["public.file-url".into(), "public.tiff".into()],
+                has_files: true,
+                has_image: true,
+                files: Some(vec![path.to_string_lossy().into_owned()]),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Files(vec![path]))
+            );
+        }
+
+        #[test]
+        fn non_existent_uri_list_falls_through_to_browser_image() {
+            let mock = MockClipboard {
+                formats: vec!["text/uri-list".into(), "image/png".into()],
+                has_files: true,
+                has_image: true,
+                files: Some(vec!["https://example.com/image.png".into()]),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn linux_webp_buffer_fallback_captures_when_png_absent() {
+            let webp_bytes = b"RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00".to_vec();
+            let mut buffers = HashMap::new();
+            buffers.insert("image/webp".to_owned(), webp_bytes.clone());
+            let mock = MockClipboard {
+                formats: vec!["image/webp".into(), "text/html".into()],
+                has_html: true,
+                html: Some(r#"<img src="https://example.com/anim.webp">"#.into()),
+                buffers,
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: webp_bytes,
+                    extension: "webp",
+                }))
+            );
+        }
+
+        #[test]
+        fn html_data_uri_image_fallback_decodes_embedded_png() {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(SAMPLE_PNG);
+            let mock = MockClipboard {
+                formats: vec!["text/html".into()],
+                has_html: true,
+                html: Some(format!(r#"<img src="data:image/png;base64,{encoded}">"#)),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn staged_promised_image_succeeds_on_retry() {
+            let mock = MockClipboard {
+                formats: vec!["image/png".into()],
+                has_image: true,
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                image_delay_reads: AtomicUsize::new(2),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_with_retries(&mock, Duration::ZERO),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn oversized_image_returns_clear_error() {
+            let mock = MockClipboard {
+                formats: vec!["image/png".into()],
+                has_image: true,
+                image_png: Some(vec![0_u8; MAX_CLIPBOARD_IMAGE_BYTES + 1]),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Error {
+                    item_kind: SyncItemKind::Image,
+                    reason: "图片超过 32 MiB 同步限制".into(),
+                }
+            );
+        }
+
+        #[test]
+        fn windows_registered_png_buffer_fallback_works_when_get_image_fails() {
+            let mut buffers = HashMap::new();
+            buffers.insert("PNG".to_owned(), SAMPLE_PNG.to_vec());
+            let mock = MockClipboard {
+                formats: vec!["HTML Format".into(), "CF_DIBV5".into(), "PNG".into()],
+                has_image: true,
+                has_html: true,
+                html: Some(r#"<img src="https://example.com/pic.png">"#.into()),
+                image_png: None,
+                buffers,
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn windows_cf_html_header_with_alt_text_still_prefers_image() {
+            let cf_html = concat!(
+                "Version:0.9\r\n",
+                "StartHTML:00000105\r\n",
+                "EndHTML:00000232\r\n",
+                "StartFragment:00000141\r\n",
+                "EndFragment:00000196\r\n",
+                "<html><body>\r\n",
+                "<!--StartFragment-->",
+                "<img src=\"https://example.com/chart.png\" alt=\"Quarterly Revenue Chart\">",
+                "<!--EndFragment-->\r\n",
+                "</body></html>"
+            );
+            assert!(html_looks_image_only(cf_html));
+
+            let mock = MockClipboard {
+                formats: vec![
+                    "HTML Format".into(),
+                    "CF_UNICODETEXT".into(),
+                    "CF_DIBV5".into(),
+                ],
+                has_image: true,
+                has_html: true,
+                has_text: true,
+                html: Some(cf_html.into()),
+                text: Some("Quarterly Revenue Chart".into()),
+                image_png: Some(SAMPLE_PNG.to_vec()),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_from_reader(&mock),
+                CaptureReadResult::Captured(CapturedPayload::Image(CapturedImage {
+                    bytes: SAMPLE_PNG.to_vec(),
+                    extension: "png",
+                }))
+            );
+        }
+
+        #[test]
+        fn jpeg_buffer_is_normalized_to_png() {
+            let jpeg_bytes = RustImageData::from_bytes(SAMPLE_PNG)
+                .unwrap()
+                .to_jpeg()
+                .unwrap()
+                .get_bytes()
+                .to_vec();
+            let mut buffers = HashMap::new();
+            buffers.insert("image/jpeg".to_owned(), jpeg_bytes);
+            let mock = MockClipboard {
+                formats: vec!["image/jpeg".into()],
+                buffers,
+                ..Default::default()
+            };
+            let CaptureReadResult::Captured(CapturedPayload::Image(captured)) =
+                capture_from_reader(&mock)
+            else {
+                panic!("expected captured image");
+            };
+            assert_eq!(captured.extension, "png");
+            assert!(captured.bytes.starts_with(PNG_SIGNATURE));
+        }
+
+        #[test]
+        fn unreadable_advertised_image_returns_error_after_retries() {
+            let mock = MockClipboard {
+                formats: vec!["image/png".into()],
+                has_image: true,
+                image_png: None,
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_with_retries(&mock, Duration::ZERO),
+                CaptureReadResult::Error {
+                    item_kind: SyncItemKind::Image,
+                    reason: "捕获图片失败：未能读取剪贴板图像数据".into(),
+                }
+            );
+        }
+
+        #[test]
+        fn staged_clipboard_image_detection_matches_only_single_staged_file() {
+            assert!(is_staged_clipboard_image(&[PathBuf::from(
+                "/tmp/clipit-image-abc123.png"
+            )]));
+            assert!(!is_staged_clipboard_image(&[PathBuf::from(
+                "/tmp/vacation.png"
+            )]));
+            assert!(!is_staged_clipboard_image(&[
+                PathBuf::from("/tmp/clipit-image-1.png"),
+                PathBuf::from("/tmp/clipit-image-2.png"),
+            ]));
         }
 
         #[test]
@@ -714,6 +1729,10 @@ mod desktop {
             assert_eq!(
                 outgoing_sync_outcome("文本", &["Mac".into()], &[]),
                 (true, "已同步文本至 Mac".into())
+            );
+            assert_eq!(
+                outgoing_sync_outcome("图片", &["Mac".into()], &[]),
+                (true, "已同步图片至 Mac".into())
             );
             assert_eq!(
                 outgoing_sync_outcome("2 个文件", &["Mac".into(), "PC".into()], &[]),
@@ -1102,6 +2121,16 @@ impl ClipboardBridge {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = paths;
+            bail!("当前平台不支持剪贴板同步")
+        }
+    }
+
+    pub fn apply_image_file(&self, path: &Path) -> Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        return desktop::apply_image_file(self, path);
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = path;
             bail!("当前平台不支持剪贴板同步")
         }
     }

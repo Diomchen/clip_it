@@ -902,30 +902,46 @@ async fn complete_transfer(
     registry.sessions.lock().await.remove(&message.transfer_id);
     if !clipboard_paths.is_empty() {
         let clipboard = clipboard.clone();
-        match tokio::task::spawn_blocking(move || clipboard.apply_files(&clipboard_paths)).await {
+        let is_image = crate::clipboard::is_staged_clipboard_image(&clipboard_paths);
+        let apply_result = if is_image {
+            let image_path = clipboard_paths[0].clone();
+            tokio::task::spawn_blocking(move || clipboard.apply_image_file(&image_path)).await
+        } else {
+            tokio::task::spawn_blocking(move || clipboard.apply_files(&clipboard_paths)).await
+        };
+        let item_kind = if is_image {
+            SyncItemKind::Image
+        } else {
+            SyncItemKind::Files
+        };
+        match apply_result {
             Ok(Err(error)) => {
                 eprintln!("文件已接收，但写入系统剪贴板失败: {error:#}");
-                feedback.failed(
-                    SyncDirection::Incoming,
-                    SyncItemKind::Files,
-                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败"),
-                );
+                let detail = if is_image {
+                    format!("已接收来自 {sender_name} 的图片，但写入剪贴板失败")
+                } else {
+                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败")
+                };
+                feedback.failed(SyncDirection::Incoming, item_kind, detail);
             }
             Err(error) => {
                 eprintln!("文件已接收，但剪贴板写入任务异常退出: {error}");
-                feedback.failed(
-                    SyncDirection::Incoming,
-                    SyncItemKind::Files,
-                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败"),
-                );
+                let detail = if is_image {
+                    format!("已接收来自 {sender_name} 的图片，但写入剪贴板失败")
+                } else {
+                    format!("已接收来自 {sender_name} 的文件，但写入剪贴板失败")
+                };
+                feedback.failed(SyncDirection::Incoming, item_kind, detail);
             }
             Ok(Ok(())) => {
-                println!("已将接收的文件写入系统剪贴板，可直接粘贴");
-                feedback.succeeded(
-                    SyncDirection::Incoming,
-                    SyncItemKind::Files,
-                    format!("已接收来自 {sender_name} 的 {files} 个文件，可直接粘贴"),
-                );
+                let detail = if is_image {
+                    println!("已将接收的图片写入系统剪贴板，可直接粘贴");
+                    format!("已接收来自 {sender_name} 的图片，可直接粘贴")
+                } else {
+                    println!("已将接收的文件写入系统剪贴板，可直接粘贴");
+                    format!("已接收来自 {sender_name} 的 {files} 个文件，可直接粘贴")
+                };
+                feedback.succeeded(SyncDirection::Incoming, item_kind, detail);
             }
         }
     } else {
